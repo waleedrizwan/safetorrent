@@ -46,7 +46,8 @@ install them.) Then:
 - **AI review (optional):** set `AI_REVIEW=yes` and `ANTHROPIC_API_KEY=…` to have Claude look
   over each scan for things no single check catches. It can only add warnings.
   Each scan sends the file list, the findings and readable text from programs
-  to Anthropic, and costs a few cents.
+  to Anthropic, and costs a few cents. The review runs in the VM, so the key is
+  copied there only while `AI_REVIEW` is on.
 
 ## Commands you'll actually use
 
@@ -111,10 +112,15 @@ This cuts the risk a lot, but it's not magic. New malware can slip past every
 scanner, and cracked software is risky no matter what. Once you open a file on
 your Mac, you're trusting the scan. A few specifics:
 
-- A program nothing vouches for (VirusTotal has never seen it, or saw it only
-  days ago; it isn't a known published file; it has no valid, unrevoked
-  signature from a publisher Windows or Apple trusts) is held as UNVOUCHED. That's what brand-new malware looks like. Copy it only
-  if you trust where it came from: `safetorrent release <id> --force`.
+- A program nothing vouches for (VirusTotal has never seen it, saw it only days
+  ago, or too few engines actually examined it; it isn't a known published
+  file; it has no valid, unrevoked code-signing signature from a publisher
+  Windows or Apple trusts) is held as UNVOUCHED. That's what brand-new malware
+  looks like. Copy it only if you trust where it came from:
+  `safetorrent release <id> --force`.
+- The Mac also holds anything a double-click would run that macOS can't check a
+  signature on: `.command`, `.jar`, `.workflow` and executable files with no
+  extension. The same `--force` copies them.
 - Rebuilt media isn't byte-identical to the torrent's, so you can't seed it
   back. `DISARM_MEDIA=no` in the config keeps the originals.
 - VirusTotal and CIRCL hashlookup see the hashes of the files they're asked
