@@ -457,7 +457,7 @@ class Authenticode(unittest.TestCase):
         self.assertTrue(all(len(line) <= 64 for line in pem.splitlines()))
         self.assertEqual(st.base64.b64decode("".join(pem.splitlines()[1:-1])), der)
 
-    def outcome(self, first, second="", fetched=True):
+    def outcome(self, first, second="", fetched=True, certs=None):
         """authenticode() with canned osslsigncode output and a stand-in for curl."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -470,6 +470,10 @@ class Authenticode(unittest.TestCase):
                     if fetched:
                         Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
                     return subprocess.CompletedProcess(cmd, 0 if fetched else 22, b"", b"")
+                if inner[:2] == ["osslsigncode", "extract-signature"]:
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                if inner[0] == "openssl":
+                    return subprocess.CompletedProcess(cmd, 0, self.CODE_CERTS if certs is None else certs, "")
                 verified = "-CRLfile" in inner
                 text = second if verified else first
                 return subprocess.CompletedProcess(cmd, 0 if verified and "Succeeded" in text else 1, text, "")
@@ -524,6 +528,25 @@ class Authenticode(unittest.TestCase):
                 state, _why = st.authenticode(work, work / "x.exe", work, work / "roots.pem")
             self.assertEqual(state, "invalid")
             self.assertEqual(victim.read_bytes(), b"untouched")
+
+    # Trimmed `openssl pkcs7 -print_certs -text -noout` (OpenSSL 3) of test certificates.
+    CODE_CERTS = 'Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                Code Signing\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n'
+    TLS_CERTS = 'Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                TLS Web Server Authentication\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n'
+    TSA_CERT = "Certificate:\n            X509v3 Extended Key Usage: critical\n                Time Stamping\n"
+
+    def test_only_certificates_for_signing_programs_count(self):
+        self.assertTrue(st.signed_for_code(self.CODE_CERTS))
+        self.assertTrue(st.signed_for_code(self.CODE_CERTS + self.TSA_CERT))
+        # Audit: a free website certificate chains to the same roots.
+        self.assertFalse(st.signed_for_code(self.TLS_CERTS))
+        self.assertFalse(st.signed_for_code(self.TLS_CERTS + self.CODE_CERTS))  # a decoy alongside doesn't help
+        self.assertFalse(st.signed_for_code(""))
+
+    def test_valid_chain_with_a_website_certificate_is_invalid(self):
+        ok = "Signer #0:\n\t\tSubject: /CN=example.com\nSignature verification: ok\nSucceeded\n"
+        (state, why), _ = self.outcome(self.SIGNED, ok, certs=self.TLS_CERTS)
+        self.assertEqual(state, "invalid")
+        self.assertIn("isn't one for signing programs", why)
 
     def test_vouching_only_touches_unvouched_windows_programs(self):
         with tempfile.TemporaryDirectory() as tmp:

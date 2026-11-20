@@ -2745,6 +2745,21 @@ def der_to_pem_crl(der: bytes) -> bytes:
     return b"-----BEGIN X509 CRL-----\n" + lines + b"\n-----END X509 CRL-----\n"
 
 
+def signed_for_code(certs_text: str) -> bool:
+    """Whether the certificates in a signature (`openssl pkcs7 -print_certs -text`) are
+    meant for signing programs. The CA file is the system's web (TLS) roots plus
+    Microsoft's, and osslsigncode before 2.11 doesn't check a certificate's purpose, so a
+    free website certificate would otherwise pass. Every end certificate must allow code
+    signing (or, for the timestamp's, timestamping), and at least one code signing."""
+    def eku(cert: str) -> str:
+        m = re.search(r"X509v3 Extended Key Usage:[^\n]*\n\s*([^\n]*)", cert)
+        return m.group(1) if m else ""
+    certs = re.split(r"^Certificate:\s*$", certs_text, flags=re.M)[1:]
+    ends = [c for c in certs if not re.search(r"^\s*CA:TRUE\b", c, re.M)]
+    return (any("Code Signing" in eku(c) for c in ends)
+            and all("Code Signing" in eku(c) or "Time Stamping" in eku(c) for c in ends))
+
+
 def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str]:
     """("valid", signer) | ("tampered", "") | ("unsigned", "") | ("invalid", why).
 
@@ -2815,6 +2830,15 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
     second = verify("-CRLfile", str(crl_file), "-TSA-CRLfile", str(crl_file))
     out = second.stdout + second.stderr
     if second.returncode == 0 and "Succeeded" in out:
+        sig = work / "signature.pem"
+        run_step(["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
+                 step_unit("authenticode", d.name), "RuntimeMaxSec=300", *offline_sandbox("512M", work),
+                 capture_output=True)
+        certs = run_step(["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
+                         step_unit("authenticode", d.name), "RuntimeMaxSec=60", *offline_sandbox("512M"),
+                         capture_output=True, text=True, errors="replace")
+        if certs.returncode != 0 or not signed_for_code(certs.stdout):
+            return "invalid", "its certificate isn't one for signing programs"
         signer = re.search(r"Signer #0:\s*\n\s*Subject: .*?CN=([^/\n]+)", out)
         return "valid", signer.group(1).strip() if signer else "an identified publisher"
     why = "revoked" if "revoked" in out.lower() else "its certificate chain doesn't lead to a trusted root"
