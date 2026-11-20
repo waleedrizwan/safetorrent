@@ -150,8 +150,28 @@ class ExtractArchives(unittest.TestCase):
             "z.z01",
         ]
         archives = {n: {"files": {"ok.txt": b"hi"}} for n in names}
-        _out, fake = self.extract(archives, [(n, 10) for n in names])
+        out, fake = self.extract(archives, [(n, 10) for n in names])
         self.assertEqual(sorted(fake.extracted), ["m.part1.rar", "old.rar", "s.7z.001", "z.zip"])
+        self.assertEqual(out, [])
+
+    def test_later_volume_without_its_first_part_is_held(self):
+        # Audit: a lone archive named tool.part2.rar was never unpacked, so a new program
+        # inside skipped the hold that the same program in tool.rar gets.
+        names = ["tool.part2.rar", "x.r00", "y.z01", "w.002", "p.part02.rar"]
+        out, fake = self.extract(
+            {n: {"files": {"evil.exe": PE}} for n in names}, [(n, 10) for n in names], category="software"
+        )
+        self.assertEqual(fake.extracted, [])
+        for n in names:
+            with self.subTest(n=n):
+                f = self.at(out, n)[0]
+                self.assertEqual(f["level"], st.WARN)
+                self.assertTrue(f["unscanned"] and f["unvouched"])
+
+    def test_padded_first_part_is_recognised(self):
+        names = ["m.part01.rar", "m.part02.rar"]
+        out, fake = self.extract({n: {"files": {"ok.txt": b"hi"}} for n in names}, [(n, 10) for n in names])
+        self.assertEqual((out, fake.extracted), ([], ["m.part01.rar"]))
 
     def test_inner_files_get_name_and_content_checks(self):
         archives = {"a.zip": {"files": {"setup.exe": PE, "film.mp4": PE, "notes.txt": b"hello"}}}

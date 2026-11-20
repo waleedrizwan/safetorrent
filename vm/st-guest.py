@@ -1613,14 +1613,35 @@ def unpackable(ext: str) -> bool:
     return kind_of(ext) == "archive" or ext in UNPACKABLE_IMAGES
 
 
-def later_volume(name: str) -> bool:
-    """Return True for the second or later volume of a multi-part archive (unpacked with the first)."""
+def first_volumes(name: str) -> set[str]:
+    """If `name` is a later volume of a multi-part archive, the names its first volume can
+    have (lower-case); otherwise empty.
+    """
+    name = name.lower()
     m = re.search(r"\.part(\d+)\.rar$", name)
-    return bool(
-        (m and int(m.group(1)) != 1)
-        or re.search(r"\.(r\d\d|z\d\d)$", name)
-        or (re.search(r"\.\d{3}$", name) and not name.endswith(".001"))
-    )
+    if m:
+        # WinRAR pads part numbers to the width of the last one: part1, part01, part001.
+        return set() if int(m.group(1)) == 1 else {name[: m.start()] + f".part{1:0{w}d}.rar" for w in (1, 2, 3, 4)}
+    if re.search(r"\.r\d\d$", name):
+        return {name[:-4] + ".rar"}
+    if re.search(r"\.z\d\d$", name):
+        return {name[:-4] + ".zip"}
+    if re.search(r"\.\d{3}$", name) and not name.endswith(".001"):
+        return {name[:-4] + ".001"}
+    return set()
+
+
+def volume_findings(rel: str, names: set[str]) -> tuple[bool, list[dict[str, Any]]]:
+    """For a later volume of a multi-part archive: (skip it, findings). Not one: (False, [])."""
+    first = first_volumes(rel)
+    if not first:
+        return False, []
+    if first & names:
+        return True, []  # 7z reads it along with the first
+    # Without its first part 7z can't open it, but a single archive can be named this
+    # way to dodge unpacking, and with it the checks on the programs inside.
+    msg = "part of a multi-part archive whose first part isn't here, so what's inside couldn't be checked"
+    return True, [finding(WARN, rel, msg, unscanned=True, unvouched=True)]
 
 
 def archive_listing(
@@ -1699,6 +1720,12 @@ def unpack_archive(
     return None, True
 
 
+SHARED_FOLDER_MSG = (
+    "the torrent has its own folder named where this archive unpacks, "
+    "so the scan couldn't tell the two apart (possible tampering)"
+)
+
+
 def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only bookkeeping
     d: Path,
     files: list[tuple[str, int]],
@@ -1720,9 +1747,14 @@ def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only boo
     sevenz = shutil.which("7z") or shutil.which("7zz")
     extracted_root = d / "extracted"
     max_bytes = int(cfg["MAX_EXTRACT_GB"]) * 1024**3
+    names = {rel.lower() for rel, _ in files}
     for rel, size in files:
         ext = ext_of(rel)
-        if not unpackable(ext) or later_volume(rel.lower()):
+        if not unpackable(ext):
+            continue
+        skip, problems = volume_findings(rel, names)
+        out += problems
+        if skip:
             continue
         # Programs are expected inside an OS image, as in a software torrent.
         inner_category = "software" if category == "iso" and ext in UNPACKABLE_IMAGES else category
@@ -1737,14 +1769,7 @@ def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only boo
         # Findings name files relative to files/ or extracted/, so the two must never share a
         # path: a planted files/<archive>.d/x.exe would answer for the extracted one.
         if depth == 0 and os.path.lexists(root / (rel + ".d")):
-            out.append(
-                finding(
-                    DANGER,
-                    rel,
-                    "the torrent has its own folder named where this archive unpacks, "
-                    "so the scan couldn't tell the two apart (possible tampering)",
-                )
-            )
+            out.append(finding(DANGER, rel, SHARED_FOLDER_MSG))
             continue
         problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=claimed)
         if problem:
