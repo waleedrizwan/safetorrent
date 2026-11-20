@@ -1699,10 +1699,23 @@ def unpack_archive(
     return None, True
 
 
-def extract_archives(
-    d: Path, files: list[tuple[str, int]], root: Path, cfg: Config, category: str, *, depth: int = 0
+def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only bookkeeping
+    d: Path,
+    files: list[tuple[str, int]],
+    root: Path,
+    cfg: Config,
+    category: str,
+    *,
+    depth: int = 0,
+    unpacked: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract archives (as the torrent user) so their contents get checked too."""
+    """Extract archives (as the torrent user) so their contents get checked too.
+
+    Adds the folders it unpacked into (relative to extracted/) to `unpacked`: the archive's
+    own files can include a folder with the same name, so only this list says which are real.
+    """
+    if unpacked is None:
+        unpacked = set()
     out: list[dict[str, Any]] = []
     sevenz = shutil.which("7z") or shutil.which("7zz")
     extracted_root = d / "extracted"
@@ -1717,7 +1730,7 @@ def extract_archives(
             die("7-Zip isn't installed in the VM, so archives can't be checked; run `safetorrent setup`")
         src = root / rel
         dest = extracted_root / (rel + ".d") if depth == 0 else src.parent / (src.name + ".d")
-        unpacked, problem = archive_listing(d, sevenz, src, rel, size=size, max_bytes=max_bytes)
+        claimed, problem = archive_listing(d, sevenz, src, rel, size=size, max_bytes=max_bytes)
         if problem:
             out.append(problem)
             continue
@@ -1733,23 +1746,26 @@ def extract_archives(
                 )
             )
             continue
-        problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=unpacked)
+        problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=claimed)
         if problem:
             out.append(problem)
         if not unpacked_ok:
             continue
-        out += unpacked_findings(d, dest, rel, cfg, inner_category, depth=depth)
+        unpacked.add(str(dest.relative_to(extracted_root)))
+        out += unpacked_findings(d, dest, rel, cfg, inner_category, depth=depth, unpacked=unpacked)
     return out
 
 
-def unpacked_findings(d: Path, dest: Path, rel: str, cfg: Config, category: str, *, depth: int) -> list[dict[str, Any]]:
+def unpacked_findings(  # noqa: PLR0913 - depth and unpacked are keyword-only bookkeeping
+    d: Path, dest: Path, rel: str, cfg: Config, category: str, *, depth: int, unpacked: set[str]
+) -> list[dict[str, Any]]:
     """Check what an archive unpacked to, and unpack the archives inside it (up to 3 deep)."""
     out: list[dict[str, Any]] = []
     inner = walk_files(dest)
     if inner:
         out += inspect_unprivileged(dest, category, "", d.name, inner=True, prefix=rel + ".d")
     if depth < 2:
-        nested = extract_archives(d, inner, dest, cfg, category, depth=depth + 1)
+        nested = extract_archives(d, inner, dest, cfg, category, depth=depth + 1, unpacked=unpacked)
         for f in nested:
             f["path"] = str(Path(rel + ".d") / f["path"])
         out += nested
@@ -1781,14 +1797,17 @@ def scan_lock(on_wait: Callable[[], object] | None = None) -> Iterator[None]:
         yield
 
 
-def too_big_for_clamav(d: Path, skipped: list[str]) -> list[dict[str, Any]]:
-    """Findings for files ClamAV skipped because of its size limits."""
+def too_big_for_clamav(skipped: list[str], unpacked: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    """Findings for files ClamAV skipped because of its size limits.
+
+    unpacked: the folders extract_archives unpacked into, whose contents ClamAV did scan.
+    """
     out: list[dict[str, Any]] = []
     media = 0
     for rel in skipped:
         if kind_of(ext_of(rel)) in MEDIA_KINDS:
             media += 1  # big videos are normal; sniff() already checked they really are media
-        elif not (d / "extracted" / (rel + ".d")).is_dir():  # unpacked: ClamAV scanned what's inside
+        elif rel + ".d" not in unpacked:  # unpacked: ClamAV scanned what's inside
             out.append(
                 finding(
                     WARN, rel, "too large for ClamAV to scan; only VirusTotal (if set up) checked it", unscanned=True
@@ -1905,11 +1924,15 @@ def extra_signatures_check() -> tuple[Any, ...]:
 
 
 def clamav_scan(
-    d: Path, on_wait: Callable[[], object] | None = None, flagged: frozenset[str] = frozenset()
+    d: Path,
+    on_wait: Callable[[], object] | None = None,
+    flagged: frozenset[str] = frozenset(),
+    unpacked: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Scan the download with ClamAV, offline, and fail closed if any file went unscanned.
 
     flagged: paths already reported as password-protected, so they aren't reported twice.
+    unpacked: folders extract_archives unpacked into (see too_big_for_clamav).
     """
     daily = sorted(CLAMAV_DB.glob("daily.c[lv]d"))
     if not daily:
@@ -1932,7 +1955,7 @@ def clamav_scan(
         )
     parsed = parse_clamav_output(res.stdout, d, flagged)
     out += parsed.findings
-    out += too_big_for_clamav(d, parsed.skipped)
+    out += too_big_for_clamav(parsed.skipped, unpacked)
     out += unscanned_files(roots, parsed.reported)
     problem = clamav_unfinished(res, parsed)
     if problem:
@@ -2953,14 +2976,19 @@ def verify_checksum(d: Path, expected: str) -> list[dict[str, Any]]:
     return [finding(DANGER, "", "no file matches the SHA-256 checksum you provided; the download may be tampered with")]
 
 
-def trust_checksum(findings: list[dict[str, Any]]) -> None:
+def trust_checksum(findings: list[dict[str, Any]], unpacked: frozenset[str] | set[str] = frozenset()) -> None:
     """A file that matches the publisher's checksum is the publisher's file, so ClamAV
     skipping it (or files inside it) for size, or VirusTotal never having seen a program
     inside it, isn't a reason to hold it back. Detections and other warnings still count.
+    "Inside it" means in the folder extract_archives unpacked it into (unpacked), never a
+    torrent folder that merely has the same name.
     """
     for v in [f["path"] for f in findings if f.get("verified")]:
+        inside = v + ".d/" if v + ".d" in unpacked else None
         for f in findings:
-            if (f.get("unscanned") or f.get("unvouched")) and (f["path"] == v or f["path"].startswith(v + ".d/")):
+            if (f.get("unscanned") or f.get("unvouched")) and (
+                f["path"] == v or (inside and f["path"].startswith(inside))
+            ):
                 f.update(level=INFO, msg=f["msg"] + "; matches the publisher's checksum")
 
 
@@ -3268,7 +3296,10 @@ def scan(d: Path, meta: dict[str, Any], cfg: Config, quiet: bool = False) -> int
         for rel in special_entries(d / "files")
     ]
     set_phase(d, meta, "Unpacking archives")
-    findings += extract_archives(d, files, d / "files", cfg, category)
+    unpacked: set[str] = set()
+    findings += extract_archives(d, files, d / "files", cfg, category, unpacked=unpacked)
+    # Kept for apply-lookups, which runs trust_checksum() later in another process.
+    meta["unpacked"] = sorted(unpacked)
     findings += packed_programs(d)
     # 7z restores the modes stored in the archive, so a file can arrive unreadable
     # (mode 000) and ClamAV, running as the torrent user, would silently skip it.
@@ -3284,7 +3315,7 @@ def scan(d: Path, meta: dict[str, Any], cfg: Config, quiet: bool = False) -> int
             print("Waiting for another virus scan to finish…", flush=True)
 
     locked = frozenset(f["path"] for f in findings if f.get("encrypted"))
-    findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked)
+    findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked, unpacked=frozenset(unpacked))
     set_phase(d, meta, "YARA rules")
     findings += yara_scan(d)
     # K-1: VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
@@ -3322,7 +3353,7 @@ def after_lookups(d: Path, meta: dict[str, Any], findings: list[dict[str, Any]],
     if meta.get("sha256"):
         set_phase(d, meta, "Checking the publisher's checksum")
         findings += verify_checksum(d, meta["sha256"])
-        trust_checksum(findings)
+        trust_checksum(findings, frozenset(meta.get("unpacked") or []))
     # After the checksum, so only programs nothing else vouched for are checked or looked up.
     set_phase(d, meta, "Checking Windows signatures")
     findings += authenticode_vouch(d, findings)
