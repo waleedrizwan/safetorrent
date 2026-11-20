@@ -2419,6 +2419,7 @@ def yara_scan(d: Path) -> list[dict[str, Any]]:
 
 VT_TOO_NEW_DAYS = 7  # antivirus engines usually need days to catch up with a new sample
 VT_TOO_OLD_DAYS = 365  # "0 detections" from a scan this old says little about today's signatures
+VT_MIN_ENGINES = 20  # engines that must have examined a program for "0 detections" to mean anything
 
 
 VT_STATUSES = ("found", "unknown", "badkey", "ratelimit", "error")
@@ -2604,6 +2605,13 @@ def vt_finding(  # noqa: PLR0911 - one return per verdict
         return finding(WARN, rel, f"{sus} engines on VirusTotal call it suspicious"), None
     if vt_freshness(kind, dates):
         return finding(WARN, rel, str(vt_freshness(kind, dates)), unvouched=True), None
+    looked = stats.get("undetected", 0) + stats.get("harmless", 0)
+    if kind == "exec" and looked < VT_MIN_ENGINES:
+        # "Unsupported type" or "timed out" from every engine is zero detections too.
+        msg = (
+            f"only {looked} antivirus engine(s) on VirusTotal actually examined this program, so no real second opinion"
+        )
+        return finding(WARN, rel, msg, unvouched=True), None
     return None, "clean"
 
 
@@ -2751,13 +2759,16 @@ def signed_for_code(certs_text: str) -> bool:
     Microsoft's, and osslsigncode before 2.11 doesn't check a certificate's purpose, so a
     free website certificate would otherwise pass. Every end certificate must allow code
     signing (or, for the timestamp's, timestamping), and at least one code signing."""
+
     def eku(cert: str) -> str:
         m = re.search(r"X509v3 Extended Key Usage:[^\n]*\n\s*([^\n]*)", cert)
         return m.group(1) if m else ""
+
     certs = re.split(r"^Certificate:\s*$", certs_text, flags=re.M)[1:]
     ends = [c for c in certs if not re.search(r"^\s*CA:TRUE\b", c, re.M)]
-    return (any("Code Signing" in eku(c) for c in ends)
-            and all("Code Signing" in eku(c) or "Time Stamping" in eku(c) for c in ends))
+    return any("Code Signing" in eku(c) for c in ends) and all(
+        "Code Signing" in eku(c) or "Time Stamping" in eku(c) for c in ends
+    )
 
 
 def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str]:
@@ -2831,12 +2842,22 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
     out = second.stdout + second.stderr
     if second.returncode == 0 and "Succeeded" in out:
         sig = work / "signature.pem"
-        run_step(["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
-                 step_unit("authenticode", d.name), "RuntimeMaxSec=300", *offline_sandbox("512M", work),
-                 capture_output=True)
-        certs = run_step(["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
-                         step_unit("authenticode", d.name), "RuntimeMaxSec=60", *offline_sandbox("512M"),
-                         capture_output=True, text=True, errors="replace")
+        run_step(
+            ["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
+            step_unit("authenticode", d.name),
+            "RuntimeMaxSec=300",
+            *offline_sandbox("512M", work),
+            capture_output=True,
+        )
+        certs = run_step(
+            ["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
+            step_unit("authenticode", d.name),
+            "RuntimeMaxSec=60",
+            *offline_sandbox("512M"),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
         if certs.returncode != 0 or not signed_for_code(certs.stdout):
             return "invalid", "its certificate isn't one for signing programs"
         signer = re.search(r"Signer #0:\s*\n\s*Subject: .*?CN=([^/\n]+)", out)

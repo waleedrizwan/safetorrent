@@ -359,6 +359,19 @@ class VirusTotalVerdicts(unittest.TestCase):
         f, _ = self.scan({"app/data.zip": b"PK9"}, {"data.zip": ("found", clean, {"first_seen": now})})
         self.assertEqual(st.max_level(f), st.INFO)
 
+    def test_zero_detections_from_engines_that_didnt_look_is_unvouched(self):
+        # Audit: results that were all "type-unsupported" or "timeout" counted as clean.
+        for stats, unvouched in (
+            ({"malicious": 0, "type-unsupported": 60, "timeout": 10}, True),
+            ({"malicious": 0, "undetected": 5, "harmless": 5, "timeout": 60}, True),
+            ({"malicious": 0, "undetected": 15, "harmless": 5}, False),
+        ):
+            with self.subTest(stats):
+                f, _ = self.scan({"app/setup.exe": b"MZ10"}, {"setup.exe": ("found", stats)})
+                self.assertEqual(any(x.get("unvouched") and x["level"] == st.WARN for x in f), unvouched, f)
+        f, _ = self.scan({"app/data.zip": b"PK11"}, {"data.zip": ("found", {"type-unsupported": 70})})
+        self.assertEqual(st.max_level(f), st.INFO)  # only programs need a real second opinion
+
     def test_rejected_key(self):
         f, _ = self.scan({"a/x.exe": b"MZ6"}, {"x.exe": ("badkey", None)})
         self.assertIn("rejected the API key", f[-1]["msg"])
@@ -511,27 +524,28 @@ class Authenticode(unittest.TestCase):
             victim.write_bytes(b"untouched")
 
             def run(cmd, **kw):
-                inner = cmd[cmd.index("--") + 1:]
+                inner = cmd[cmd.index("--") + 1 :]
                 if inner[0] == "curl":
                     Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
                     (work / "crls.pem").symlink_to(victim)  # the compromised curl plants the link
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 return subprocess.CompletedProcess(cmd, 1, self.SIGNED, "")
+
             real_unlink = Path.unlink
 
             def racing_unlink(path, *a, **kw):  # and re-plants it right after root removes it
                 real_unlink(path, *a, **kw)
                 if path.name == "crls.pem":
                     path.symlink_to(victim)
-            with mock.patch.object(st, "run", side_effect=run), \
-                 mock.patch.object(Path, "unlink", racing_unlink):
+
+            with mock.patch.object(st, "run", side_effect=run), mock.patch.object(Path, "unlink", racing_unlink):
                 state, _why = st.authenticode(work, work / "x.exe", work, work / "roots.pem")
             self.assertEqual(state, "invalid")
             self.assertEqual(victim.read_bytes(), b"untouched")
 
     # Trimmed `openssl pkcs7 -print_certs -text -noout` (OpenSSL 3) of test certificates.
-    CODE_CERTS = 'Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                Code Signing\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n'
-    TLS_CERTS = 'Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                TLS Web Server Authentication\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n'
+    CODE_CERTS = "Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                Code Signing\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n"
+    TLS_CERTS = "Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                TLS Web Server Authentication\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n"
     TSA_CERT = "Certificate:\n            X509v3 Extended Key Usage: critical\n                Time Stamping\n"
 
     def test_only_certificates_for_signing_programs_count(self):
