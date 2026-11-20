@@ -1,6 +1,7 @@
 """Tests for host/receive.py, which unpacks the VM's tar stream on the Mac. The VM
 is untrusted, so the stream is built here with every kind of hostile member."""
 
+import importlib.util
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,6 +125,24 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn(b"more than was scanned", res.stderr)
         self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_more_than_the_disk_can_hold_is_refused_before_writing(self):
+        # Audit: the limit is the VM's own manifest total, so a compromised VM could fill the disk.
+        free = shutil.disk_usage(self.stage).free
+        self.scanned(free)
+        res = self.receive(tar_of([("a.mkv", tarfile.REGTYPE, b"x")]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(b"not enough free space", res.stderr)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_too_many_entries_is_refused(self):
+        spec = importlib.util.spec_from_file_location("receive", RECEIVE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        stream = io.BytesIO(tar_of([(f"d{i}", tarfile.DIRTYPE, b"") for i in range(6)]))
+        with unittest.mock.patch.object(mod, "MAX_ENTRIES", 5):
+            with self.assertRaisesRegex(mod.Refused, "more than 5 files and folders"):
+                mod.receive(str(self.stage), 10, stream)
 
     def test_truncated_stream_is_refused(self):
         data = tar_of([("a.mkv", tarfile.REGTYPE, b"x" * 100000)])
