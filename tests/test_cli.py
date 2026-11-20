@@ -283,6 +283,7 @@ class Release(unittest.TestCase):
             "Show\x7f",
             "x" * 256,
             "é" * 128,
+            "Show\x9b2J",
         ):
             with self.subTest(name=name):
                 self.log.unlink(missing_ok=True)
@@ -495,6 +496,19 @@ class Release(unittest.TestCase):
         self.log.unlink()
         self.env["FAKE_MANIFEST"] = str(self.manifest_of({"Show/ep1.mkv": video, "Show/ep2.mkv": video}))
         self.assert_mismatch_refused(self.release("scanned", "CLEAN"), "missing: Show/ep2.mkv")
+
+    def test_escape_sequences_in_the_manifest_dont_reach_the_terminal(self):
+        # Audit: the manifest comes from the VM, and missing paths were printed as they were.
+        video = (self.vm_files / "Show" / "ep1.mkv").read_bytes()
+        self.env["FAKE_MANIFEST"] = str(self.manifest_of({"Show/ep1.mkv": video, "Show/\x1b]52;c;aGk=\x07x": b""}))
+        res = self.release("scanned", "CLEAN")
+        self.assert_mismatch_refused(res, "missing: Show/?]52;c;aGk=?x")
+        self.assertNotIn("\x1b]", res.stderr)  # only the CLI's own colours
+
+    def test_status_from_the_vm_is_printed_safely(self):
+        res = self.release("scan\x1b]0;pwned\x07", "CLEAN")
+        self.assertIn("(status: scan????pwned?)", res.stderr)
+        self.assertNotIn("\x1b]", res.stderr)
 
     def test_hostile_stream_from_the_vm_writes_nothing_outside(self):
         """A compromised VM sends whatever it likes: a path out of the staging folder."""

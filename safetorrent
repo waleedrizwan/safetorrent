@@ -232,13 +232,30 @@ push() {
 
 # Run the VM agent as root. A freshly pushed agent is installed to /opt first
 # (root-owned, so background jobs never run a file the VM user could edit).
-guest() {
-  limactl shell --workdir / "$VM" -- sh -c '
+GUEST_SCRIPT='
     cd
     if [ -f st-in/st-guest.py ]; then
       sudo install -D -m 755 st-in/st-guest.py /opt/safetorrent/st-guest.py && rm st-in/st-guest.py
     fi
-    exec sudo python3 /opt/safetorrent/st-guest.py "$@"' st-guest "$@"
+    exec sudo python3 /opt/safetorrent/st-guest.py "$@"'
+
+# Whatever reaches the terminal goes through host/term_safe.py: the VM is untrusted,
+# and escape sequences can repaint what's on screen or set the clipboard. Output a
+# caller captures is data, checked where it's used. Lima gives the VM a terminal only
+# when its own stdout is one, so for interactive use `script` provides one (the VM's
+# prompts and live progress need it) and what it prints is filtered.
+term_safe() { /usr/bin/python3 -I "$ROOT/host/term_safe.py"; }
+guest() {
+  local cmd=(limactl shell --workdir / "$VM" -- sh -c "$GUEST_SCRIPT" st-guest "$@")
+  if [[ -t 1 && -t 0 ]]; then
+    script -q /dev/null "${cmd[@]}" | term_safe
+  elif [[ -t 1 ]]; then
+    "${cmd[@]}" 2>&1 | term_safe
+  elif [[ -t 2 ]]; then
+    "${cmd[@]}" 2> >(term_safe >&2)
+  else
+    "${cmd[@]}"
+  fi
 }
 
 # K-1: lookups that need an API key. The VM says which hashes to look up and builds the
@@ -320,10 +337,11 @@ take_lock() {
 }
 
 # One harmless file or folder name: not empty, at most 255 bytes, no /, no control
-# characters, and not hidden (which also rules out . and ..).
+# characters (including the 8-bit C1 ones, two bytes in UTF-8, which some terminals
+# act on), and not hidden (which also rules out . and ..).
 safe_name() {
-  local LC_ALL=C
-  [[ -n "$1" && ${#1} -le 255 && "$1" != */* && "$1" != .* && "$1" != *[[:cntrl:]]* ]]
+  local LC_ALL=C c1=$'\xc2'[$'\x80'-$'\x9f']
+  [[ -n "$1" && ${#1} -le 255 && "$1" != */* && "$1" != .* && "$1" != *[[:cntrl:]]* && "$1" != *$c1* ]]
 }
 
 # S-3: a download is copied no sooner than a day after the Mac first saw its scan, and
@@ -390,7 +408,7 @@ release() {
   case "$status" in
     scanned) ;;
     released) [[ -n "$again" ]] || die "$rid is already on your Mac. To copy it again: safetorrent release $rid --again" ;;
-    *) die "$rid hasn't finished downloading and scanning (status: $status)" ;;
+    *) die "$rid hasn't finished downloading and scanning (status: ${status//[^a-z-]/?})" ;;
   esac
   # Only CLEAN copies without --force. A WARNING is something a check couldn't rule out.
   case "$verdict" in

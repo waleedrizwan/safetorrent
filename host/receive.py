@@ -22,7 +22,7 @@ import sys
 import tarfile
 from typing import IO, Any
 
-CONTROL = {chr(c) for c in range(32)} | {"\x7f"}
+CONTROL = {chr(c) for c in range(32)} | {chr(c) for c in range(0x7F, 0xA0)}  # C0, DEL and C1
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -128,7 +128,7 @@ def main() -> int:
     try:
         receive(sys.argv[1], scanned_total(sys.argv[2]), sys.stdin.buffer)
     except Refused as e:
-        print(f"refused the copy from the VM: {e}", file=sys.stderr)
+        print("refused the copy from the VM: " + "".join("?" if c in CONTROL else c for c in str(e)), file=sys.stderr)
         return 1
     return 0
 

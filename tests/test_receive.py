@@ -102,6 +102,7 @@ class Receive(unittest.TestCase):
             "fifo": [("pipe", tarfile.FIFOTYPE, b"")],
             "char device": [("dev", tarfile.CHRTYPE, b"")],
             "escape sequence in name": [("Show\x1b]52;c;x\x07.mkv", tarfile.REGTYPE, b"x")],
+            "8-bit escape in name": [("Show\x9b2J.mkv", tarfile.REGTYPE, b"x")],
             "duplicate overwrites": [("a", tarfile.REGTYPE, b"first"), ("a", tarfile.REGTYPE, b"second")],
         }
         for label, members in cases.items():

@@ -156,7 +156,8 @@ def code_items(stage: Path) -> list[tuple[str, str]]:
 def unsigned_runnables(stage: Path, files: list[tuple[str, int]]) -> list[str]:
     """Paths (bundles whole) a double-click runs that macOS can't check a signature on:
     the CLICK_TO_RUN types, and any executable file with no extension (Finder runs those
-    in Terminal) that isn't a Mac program (code_items checks those)."""
+    in Terminal) that isn't a Mac program (code_items checks those).
+    """
     out: set[str] = set()
     for rel, _size in files:
         ext = st.ext_of(rel)
