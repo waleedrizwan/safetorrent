@@ -19,6 +19,28 @@ PROFILE = ROOT / "host" / "receive.sb"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
+def sandbox(stage: str, python_home: str = "") -> list[str]:
+    """sandbox-exec with receive.sb's parameters, as `safetorrent` passes them. python_home:
+    where the Python under test lives, if not the one /usr/bin/python3 runs."""
+
+    def real(p):
+        return os.path.realpath(p)
+
+    dev = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True).stdout.strip()
+    tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+    return [
+        SANDBOX_EXEC,
+        "-f",
+        str(PROFILE),
+        "-D",
+        f"STAGE={stage}",
+        "-D",
+        f"TMP={real(tmp)}",
+        "-D",
+        f"DEVELOPER={real(python_home or dev or '/Library/Developer/CommandLineTools')}",
+    ]
+
+
 def tar_of(members) -> bytes:
     """members: (name, type, data) with type a tarfile type constant."""
     buf = io.BytesIO()
@@ -145,7 +167,7 @@ class Receive(unittest.TestCase):
         stage = os.path.realpath(self.stage)
         probe = f"open({str(target)!r}, 'w').write('x')"
         res = subprocess.run(
-            [SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}", "/usr/bin/python3", "-I", "-c", probe],
+            [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe],
             capture_output=True,
             text=True,
             timeout=60,
@@ -155,11 +177,43 @@ class Receive(unittest.TestCase):
         self.assertIn("Operation not permitted", res.stderr)
         self.assertFalse(target.exists())
         # The real receiver works under the same profile.
-        res = self.receive(
-            tar_of([("a.mkv", tarfile.REGTYPE, b"x")]), SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}"
-        )
+        res = self.receive(tar_of([("a.mkv", tarfile.REGTYPE, b"x")]), *sandbox(stage, sys.base_prefix))
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.stage / "a.mkv").read_bytes(), b"x")
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC), "needs macOS's sandbox-exec")
+    def test_sandbox_runs_nothing_else_and_writes_nothing_else(self):
+        """Audit: the xcrun_db rule matched that name in any folder (~/Library/LaunchAgents
+        included), and (allow default) let code in the sandbox start other programs."""
+        stage = os.path.realpath(self.stage)
+        outside = self.tmp / "out" / "xcrun_db.plist"
+        for probe in (
+            f"open({str(outside)!r}, 'w').write('x')",
+            "import subprocess; subprocess.run(['/bin/sh', '-c', 'true'])",
+            "import subprocess; subprocess.run(['/usr/bin/osascript', '-e', '1'])",
+            "import subprocess; subprocess.run(['/bin/launchctl', 'list'])",
+        ):
+            with self.subTest(probe):
+                res = subprocess.run(
+                    [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe], capture_output=True, text=True, timeout=60
+                )
+                self.assertNotEqual(res.returncode, 0, res.stderr)
+                self.assertIn("Operation not permitted", res.stderr)
+        self.assertFalse(outside.exists())
+        res = subprocess.run(
+            [
+                *sandbox(stage),
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                "import subprocess; print(subprocess.run(['/usr/bin/codesign', '-dv', '/bin/ls'],"
+                " capture_output=True).returncode)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(res.stdout.strip(), "0", res.stderr)
 
 
 if __name__ == "__main__":

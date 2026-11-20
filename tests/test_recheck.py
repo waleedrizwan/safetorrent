@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
 spec = importlib.util.spec_from_file_location("recheck", ROOT / "host" / "recheck.py")
 rc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rc)
@@ -67,8 +68,10 @@ class ClickToRun(Base):
         self.put("Tool/Do.workflow/Contents/Info.plist", b"<plist/>")
         run_me = self.put("Tool/run_me", b"#!/bin/sh\n")
         run_me.chmod(0o755)
-        self.assertEqual(sorted(p for p, _ in self.blocked("Tool")),
-                         ["Tool/Do.workflow", "Tool/helper.jar", "Tool/install.command", "Tool/run_me"])
+        self.assertEqual(
+            sorted(p for p, _ in self.blocked("Tool")),
+            ["Tool/Do.workflow", "Tool/helper.jar", "Tool/install.command", "Tool/run_me"],
+        )
 
     def test_plain_files_and_non_executable_scripts_pass(self):
         self.put("Tool/README", b"read me")
@@ -171,19 +174,9 @@ class RealSignatures(Base):
         self.app(sign=False)
         self.put("T/ls", Path("/bin/ls").read_bytes())
         stage = str(self.stage.resolve())
+        sandbox = importlib.import_module("test_receive").sandbox
         res = subprocess.run(
-            [
-                "/usr/bin/sandbox-exec",
-                "-f",
-                str(ROOT / "host" / "receive.sb"),
-                "-D",
-                f"STAGE={stage}",
-                "/usr/bin/python3",
-                "-I",
-                str(ROOT / "host" / "recheck.py"),
-                stage,
-                "T",
-            ],
+            [*sandbox(stage), "/usr/bin/python3", "-I", str(ROOT / "host" / "recheck.py"), stage, "T"],
             capture_output=True,
             text=True,
             timeout=120,

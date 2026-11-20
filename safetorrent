@@ -344,6 +344,15 @@ hold_verdict() { local _f v; read -r _f v < "$HOLD_DIR/$1" 2>/dev/null; echo "$v
 
 when() { date -r "$1" '+%a %H:%M' 2>/dev/null || date -d "@$1" '+%a %H:%M'; }
 
+# Run "$@" under host/receive.sb, writing only inside the staging folder $1 (a real path).
+sandboxed() {
+  local stage=$1 tmpdir dev; shift
+  tmpdir=$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P) || die "can't find your temp folder"
+  dev=$(cd "$(xcode-select -p 2>/dev/null || echo /Library/Developer/CommandLineTools)" && pwd -P) \
+    || die "macOS's developer tools (which provide /usr/bin/python3) aren't installed: xcode-select --install"
+  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" -D TMP="$tmpdir" -D DEVELOPER="$dev" "$@"
+}
+
 release() {
   local id=$1 force="" again="" no_wait="" program="" info rid status verdict auto name _at
   shift
@@ -427,7 +436,7 @@ release() {
   # only plain files and folders, under a sandbox that can't write anywhere but $tmp.
   [[ -x /usr/bin/sandbox-exec ]] || die "macOS's sandbox-exec is missing, so nothing can be copied out of the VM safely"
   local stage; stage=$(cd "$tmp" && pwd -P)   # the sandbox matches real paths (/private/var…)
-  guest send "$rid" </dev/null | /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
+  guest send "$rid" </dev/null | sandboxed "$stage" \
     /usr/bin/python3 -I "$ROOT/host/receive.py" "$stage" "$manifest" || die "not copying anything"
   # receive.py never creates anything else, but this is the last gate before your Mac:
   # a symlink could point at ~/.ssh or ~/Library.
@@ -441,8 +450,7 @@ release() {
   # it reads the copy but can't write outside it or use the network.
   echo "Checking it on your Mac too…"
   local held first
-  if ! held=$(/usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
-              /usr/bin/python3 -I "$ROOT/host/recheck.py" "$stage" "$name" 2>&1); then
+  if ! held=$(sandboxed "$stage" /usr/bin/python3 -I "$ROOT/host/recheck.py" "$stage" "$name" 2>&1); then
     printf '%s\n' "$held" >&2
     first=$(printf '%s\n' "$held" | grep -m1 '✖' | sed 's/^ *✖ //' || true)
     [[ -n "$force" ]] || die "your Mac's own check held it back: ${first:-see above}; not copying anything. (Override: safetorrent release $rid --force)"
@@ -457,8 +465,7 @@ release() {
   # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
   local mode=hold prc=0
   [[ -n "$program" ]] && mode=program
-  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
-    /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
+  sandboxed "$stage" /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
   if (( prc == 3 )); then
     die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
   elif (( prc != 0 )); then

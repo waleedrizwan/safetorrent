@@ -1,5 +1,9 @@
-;; sandbox-exec profile for receive.py: it may write only inside the staging
-;; folder (passed as -D STAGE=<real path>) and may not use the network.
+;; sandbox-exec profile for receive.py and recheck.py: they may write only inside the
+;; staging folder, use no network, and run nothing but Python and Apple's code-signing
+;; tools. Parameters (all real paths, as the sandbox matches them):
+;;   STAGE      the staging folder
+;;   TMP        the user's temp folder, $(getconf DARWIN_USER_TEMP_DIR)
+;;   DEVELOPER  the folder holding the Python that /usr/bin/python3 runs, $(xcode-select -p)
 ;; sandbox-exec is deprecated but still ships with macOS; `safetorrent doctor`
 ;; reports it if it's ever missing, and release refuses to copy without it.
 (version 1)
@@ -8,5 +12,15 @@
 (deny file-write*)
 (allow file-write* (subpath (param "STAGE")))
 (allow file-write-data (literal "/dev/null"))
-;; /usr/bin/python3 is a shim: xcrun caches its lookup in a file named xcrun_db*.
-(allow file-write* (regex #"/xcrun_db[^/]*$"))
+;; /usr/bin/python3 is a shim: xcrun caches its lookup in a file named xcrun_db* in TMP.
+;; Directly in TMP only (TMP is letters, digits, _ and /, so it's safe inside a regex).
+(allow file-write* (regex (string-append "^" (param "TMP") "/xcrun_db[^/]*$")))
+;; codesign and spctl parse the untrusted files. Should something take one over, it
+;; mustn't start anything outside the sandbox: no other programs (launchctl, open,
+;; osascript), no LaunchServices and no Apple Events.
+(deny process-exec*)
+(allow process-exec* (literal "/usr/bin/python3") (subpath (param "DEVELOPER"))
+                     (literal "/usr/bin/codesign") (literal "/usr/sbin/spctl"))
+(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd")
+                  (global-name-prefix "com.apple.lsd.")
+                  (global-name "com.apple.coreservices.appleevents"))
