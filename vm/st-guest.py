@@ -2800,9 +2800,18 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
                 pass
     if not crls:
         return "invalid", "its certificate's revocation list couldn't be fetched"
+    # work/ belongs to the torrent user, so root must not follow anything planted there: a
+    # link at crls.pem would have root write lines of the CRL (attacker-chosen base64)
+    # into a file of the link's choosing. O_EXCL refuses any existing name, links included.
     crl_file = work / "crls.pem"
-    crl_file.write_bytes(crls)
-    os.chmod(crl_file, 0o644)
+    with contextlib.suppress(FileNotFoundError):
+        crl_file.unlink()
+    try:
+        fd = os.open(crl_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        return "invalid", "its revocation list couldn't be saved for checking (possible tampering)"
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(crls)
     second = verify("-CRLfile", str(crl_file), "-TSA-CRLfile", str(crl_file))
     out = second.stdout + second.stderr
     if second.returncode == 0 and "Succeeded" in out:

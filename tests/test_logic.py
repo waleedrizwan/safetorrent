@@ -499,6 +499,32 @@ class Authenticode(unittest.TestCase):
         self.assertEqual(self.outcome(self.SIGNED, "certificate revoked\nFailed\n")[0][0], "invalid")
         self.assertEqual(self.outcome(self.SIGNED, fetched=False)[0][0], "invalid")
 
+    def test_root_doesnt_follow_a_link_planted_at_the_crl_file(self):
+        # Audit: work/ is the torrent user's; a link at crls.pem had root write CRL lines anywhere.
+        with tempfile.TemporaryDirectory() as tmp:
+            work, victim = Path(tmp) / "work", Path(tmp) / "victim"
+            work.mkdir()
+            victim.write_bytes(b"untouched")
+
+            def run(cmd, **kw):
+                inner = cmd[cmd.index("--") + 1:]
+                if inner[0] == "curl":
+                    Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
+                    (work / "crls.pem").symlink_to(victim)  # the compromised curl plants the link
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return subprocess.CompletedProcess(cmd, 1, self.SIGNED, "")
+            real_unlink = Path.unlink
+
+            def racing_unlink(path, *a, **kw):  # and re-plants it right after root removes it
+                real_unlink(path, *a, **kw)
+                if path.name == "crls.pem":
+                    path.symlink_to(victim)
+            with mock.patch.object(st, "run", side_effect=run), \
+                 mock.patch.object(Path, "unlink", racing_unlink):
+                state, _why = st.authenticode(work, work / "x.exe", work, work / "roots.pem")
+            self.assertEqual(state, "invalid")
+            self.assertEqual(victim.read_bytes(), b"untouched")
+
     def test_vouching_only_touches_unvouched_windows_programs(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
