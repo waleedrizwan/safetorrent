@@ -601,6 +601,27 @@ class ExtraSignatures(unittest.TestCase):
         for kept in ("badmacro", "malwarehash", "rogue", "winnow_malware"):
             self.assertNotIn(kept, off)
 
+    def test_no_list_that_can_whitelist_files_or_switch_signatures_off(self):
+        # Audit: .fp and .ign2 lists from a third-party mirror could blind ClamAV.
+        off = {line.split()[0][4:] for line in st.fangfrisch_conf().splitlines() if line.startswith("url_")}
+        self.assertIn("malwareexpert_fp", off)
+        self.assertIn("sigwhitelist", off)
+        self.assertFalse([n for n in st.EXTRA_SIGNATURES if n.endswith((".fp", ".ign", ".ign2", ".sfp"))])
+
+    def test_whitelists_left_by_earlier_versions_are_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)
+            for name in ("sigwhitelist.ign2", "malware.expert.fp", "badmacro.ndb"):
+                (db / name).write_text("x")
+            with (
+                mock.patch.object(st, "CLAMAV_DB", db),
+                mock.patch.object(st, "FANGFRISCH_CONF", db / "conf"),
+                mock.patch.object(st, "FANGFRISCH_DB", db / "f" / "db.sqlite"),
+                mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                st.update_extra_signatures()
+            self.assertEqual(sorted(p.name for p in db.iterdir() if p.is_file()), ["badmacro.ndb", "conf"])
+
 
 class AiReview(unittest.TestCase):
     """The opt-in Claude review, against a stand-in for the API."""

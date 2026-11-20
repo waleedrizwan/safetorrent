@@ -1860,9 +1860,10 @@ EXTRA_SIGNATURES = (
     "malware.expert.hdb",
     "malware.expert.ndb",
     "malware.expert.ldb",
-    "malware.expert.fp",
-    "sigwhitelist.ign2",
 )
+# .fp lists vouch for files and .ign2 lists switch signatures off, ClamAV's own included:
+# from a third-party mirror, one bad update could quietly blind the whole scan.
+NEVER_SIGNATURES = ("malware.expert.fp", "sigwhitelist.ign2")
 EXTRA_SIGNATURE_PREFIXES = ("Sanesecurity.", "winnow.")
 SANESECURITY_MIRROR = "https://mirror.rollernet.us/sanesecurity/"
 EXTRA_SIGNATURES_MAX_AGE_DAYS = 7
@@ -1924,6 +1925,9 @@ def update_extra_signatures() -> str | None:
     if not FANGFRISCH_CONF.exists() or FANGFRISCH_CONF.read_text() != fangfrisch_conf():
         FANGFRISCH_CONF.write_text(fangfrisch_conf())
         os.chmod(FANGFRISCH_CONF, 0o644)
+    for name in NEVER_SIGNATURES:  # downloaded by earlier versions
+        with contextlib.suppress(FileNotFoundError):
+            (CLAMAV_DB / name).unlink()
     run(["install", "-d", "-o", "clamav", "-g", "clamav", "-m", "770", str(FANGFRISCH_DB.parent)])
     if not FANGFRISCH_DB.exists():
         run(
