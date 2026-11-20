@@ -246,15 +246,15 @@ GUEST_SCRIPT='
 # prompts and live progress need it) and what it prints is filtered.
 term_safe() { /usr/bin/python3 -I "$ROOT/host/term_safe.py"; }
 guest() {
-  local cmd=(limactl shell --workdir / "$VM" -- sh -c "$GUEST_SCRIPT" st-guest "$@")
+  local vm_cmd=(limactl shell --workdir / "$VM" -- sh -c "$GUEST_SCRIPT" st-guest "$@")
   if [[ -t 1 && -t 0 ]]; then
-    script -q /dev/null "${cmd[@]}" | term_safe
+    script -q /dev/null "${vm_cmd[@]}" | term_safe
   elif [[ -t 1 ]]; then
-    "${cmd[@]}" 2>&1 | term_safe
+    "${vm_cmd[@]}" 2>&1 | term_safe
   elif [[ -t 2 ]]; then
-    "${cmd[@]}" 2> >(term_safe >&2)
+    "${vm_cmd[@]}" 2> >(term_safe >&2)
   else
-    "${cmd[@]}"
+    "${vm_cmd[@]}"
   fi
 }
 
