@@ -1721,6 +1721,18 @@ def extract_archives(
         if problem:
             out.append(problem)
             continue
+        # Findings name files relative to files/ or extracted/, so the two must never share a
+        # path: a planted files/<archive>.d/x.exe would answer for the extracted one.
+        if depth == 0 and os.path.lexists(root / (rel + ".d")):
+            out.append(
+                finding(
+                    DANGER,
+                    rel,
+                    "the torrent has its own folder named where this archive unpacks, "
+                    "so the scan couldn't tell the two apart (possible tampering)",
+                )
+            )
+            continue
         problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=unpacked)
         if problem:
             out.append(problem)

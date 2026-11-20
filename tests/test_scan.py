@@ -270,6 +270,15 @@ class ExtractArchives(unittest.TestCase):
         self.assertEqual(fake.extracted, ["outer.zip"])
         self.assertEqual(list(victim.iterdir()), [])
 
+    def test_torrent_folder_named_like_the_unpack_folder_is_danger(self):
+        # Audit: a signed decoy at files/X/setup.zip.d/evil.exe vouched for the unsigned
+        # evil.exe unpacked from X/setup.zip, because findings name both the same way.
+        files = [("X/setup.zip", 100), ("X/setup.zip.d/evil.exe", 100)]
+        out, fake = self.extract({"setup.zip": {"files": {"evil.exe": PE}}}, files, category="software")
+        self.assertEqual([f["level"] for f in self.at(out, "X/setup.zip")], [st.DANGER])
+        self.assertIn("couldn't tell the two apart", self.at(out, "X/setup.zip")[0]["msg"])
+        self.assertEqual(fake.extracted, [])
+
     def test_unpack_folder_resolving_outside_quarantine_is_danger(self):
         # A link planted in a parent folder (mkdir -p runs as the torrent user, so it only gets that user's rights).
         elsewhere = self.tmp / "elsewhere"
