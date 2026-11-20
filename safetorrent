@@ -211,13 +211,19 @@ ensure_vm() {
   esac
 }
 
+# The config the VM gets. Root in the VM can read it, and the VM is untrusted, so the
+# API keys stay on the Mac (K-1: the Mac makes the lookups) and the download folder (a
+# path on this Mac) never goes in either.
+vm_config() {
+  grep -vE '^[[:space:]]*(export[[:space:]]+)?(VT_API_KEY|ANTHROPIC_API_KEY|DOWNLOAD_DIR)[[:space:]]*=' "$CONF" || true
+}
+
 # Copy the agent, config and any extra files into the VM's inbox (~/st-in).
 push() {
   local stage
   stage=$(mktemp -d)
   cp "$ROOT/vm/st-guest.py" "$stage/"
-  # K-1: the API keys stay on the Mac; the VM gets the config without them.
-  [[ -f "$CONF" ]] && { grep -vE '^[[:space:]]*(export[[:space:]]+)?(VT_API_KEY|ANTHROPIC_API_KEY)[[:space:]]*=' "$CONF" > "$stage/config" || true; }
+  if [[ -f "$CONF" ]]; then (umask 077; vm_config > "$stage/config"); fi
   if [[ -f "$CONF_DIR/wg0.conf" ]]; then cp "$CONF_DIR/wg0.conf" "$stage/"; else touch "$stage/no-vpn-config"; fi
   for extra in "$@"; do cp "$extra" "$stage/"; done
   limactl copy "$stage"/* "$VM:st-in/" >/dev/null
