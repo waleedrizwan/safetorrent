@@ -204,6 +204,7 @@ class LauncherProof(ServerBase):
     def test_ping_proves_the_server_knows_the_token(self):
         import hashlib
         import hmac
+
         nonce = "ab" * 16
         status, _, res = self.request("GET", f"/ping?nonce={nonce}", token=False)
         self.assertEqual(status, 200)
@@ -211,7 +212,9 @@ class LauncherProof(ServerBase):
         conn.request("GET", f"/ping?nonce={nonce}")
         body = conn.getresponse().read().decode()
         conn.close()
-        self.assertEqual(body, "safetorrent " + hmac.new(self.token.encode(), nonce.encode(), hashlib.sha256).hexdigest())
+        self.assertEqual(
+            body, "safetorrent " + hmac.new(self.token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+        )
         self.assertNotIn(self.token, body)
 
     def launch(self, port: int, home: str) -> subprocess.CompletedProcess:
@@ -225,11 +228,13 @@ class LauncherProof(ServerBase):
         (stub / "open").write_text("#!/bin/sh\necho opened >&2\n")
         (stub / "open").chmod(0o755)
         env = dict(os.environ, HOME=home, SAFETORRENT_PORT=str(port), PATH=f"{stub}:/usr/bin:/bin")
-        return subprocess.run(["/bin/bash", str(root / "gui" / "launch.sh")], env=env, capture_output=True,
-                              text=True, timeout=60)
+        return subprocess.run(
+            ["/bin/bash", str(root / "gui" / "launch.sh")], env=env, capture_output=True, text=True, timeout=60
+        )
 
     def test_launcher_never_sends_the_token_to_an_impostor(self):
         import http.server
+
         got = []
 
         class Impostor(http.server.BaseHTTPRequestHandler):
@@ -241,7 +246,9 @@ class LauncherProof(ServerBase):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"safetorrent")
+
             do_GET = do_POST = handle_one
+
         port = free_port()
         fake = http.server.ThreadingHTTPServer(("127.0.0.1", port), Impostor)
         threading.Thread(target=fake.serve_forever, daemon=True).start()
@@ -502,10 +509,23 @@ def hostile_state():
         "errors": {"abcdef0123": XSS},
         "health": {
             "blocked": True,
-            "checks": [{"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"}],
+            "checks": [
+                {"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"},
+                {"id": "disk", "state": 'warn"><img src="x', "title": "t", "detail": "d", "fix": None},
+            ],
         },
         "health_error": None,
-        "items": [item, stopped],
+        "items": [
+            item,
+            stopped,
+            dict(
+                item,
+                id="abcdef0125",
+                status="downloading",
+                scan=None,
+                progress={"percent": '5%"><img src="x', "done": "1"},
+            ),
+        ],
         "settings": {
             "vt_key_set": True,
             "vt_key_hint": XSS,
@@ -630,6 +650,40 @@ class UntrustedItems(ServerBase):
         )
         self.assertEqual(self.srv.sanitize_item(dict(base, release_verdict="<b>"))["release_verdict"], "SUSPICIOUS")
         self.assertNotIn("release_verdict", self.srv.sanitize_item(base))
+
+    def test_health_and_progress_are_checked_too(self):
+        # Audit: a check's state and a download's percent went into the page unescaped.
+        h = self.srv.sanitize_health(
+            {
+                "blocked": False,
+                "checks": [
+                    {
+                        "id": "vpn",
+                        "state": 'x"><button data-fix=update>',
+                        "title": 5,
+                        "detail": None,
+                        "fix": 'a" onclick="x',
+                    },
+                    "junk",
+                    {"id": "virusdb", "state": "ok", "title": "Fine", "detail": "", "fix": "update"},
+                ],
+            }
+        )
+        self.assertEqual([(c["state"], c["fix"]) for c in h["checks"]], [("block", None), ("ok", "update")])
+        self.assertEqual(h["checks"][0]["title"], "5")
+        self.assertTrue(h["blocked"])  # an unreadable check blocks downloads
+        self.assertTrue(self.srv.sanitize_health("nonsense")["blocked"])
+        m = self.srv.sanitize_item(
+            {
+                "id": self.ID,
+                "status": "downloading",
+                "progress": {"percent": '50%"><img src=x>', "peers": "<b>", "done": "1 GB"},
+            }
+        )
+        self.assertEqual((m["progress"]["percent"], m["progress"]["peers"], m["progress"]["done"]), (0, 0, "1 GB"))
+        self.assertEqual(
+            self.srv.sanitize_item({"id": self.ID, "progress": {"percent": 900}})["progress"]["percent"], 100
+        )
 
     def test_ordinary_items_pass_through(self):
         item = {

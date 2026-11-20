@@ -275,10 +275,38 @@ def vm_age_check() -> dict[str, Any] | None:
     }
 
 
+CHECK_STATES = {"ok", "warn", "block"}
+
+
+def sanitize_health(h) -> dict:
+    """The VM's health report, checked like sanitize_item: it goes into the page."""
+    h = h if isinstance(h, dict) else {}
+    checks = []
+    for c in h.get("checks") if isinstance(h.get("checks"), list) else []:
+        if isinstance(c, dict):
+            checks.append(
+                {
+                    "id": str(c.get("id") or ""),
+                    "state": c["state"] if c.get("state") in CHECK_STATES else "block",
+                    "title": str(c.get("title") or ""),
+                    "detail": str(c.get("detail") or ""),
+                    "fix": c["fix"]
+                    if isinstance(c.get("fix"), str) and re.fullmatch(r"[a-z_]{1,32}", c["fix"])
+                    else None,
+                }
+            )
+    # Anything unreadable blocks downloads rather than allowing them.
+    return {
+        **h,
+        "checks": checks,
+        "blocked": h.get("blocked") is not False or any(c["state"] == "block" for c in checks),
+    }
+
+
 def refresh_health() -> None:
     """Ask the VM for its safety checks and add the Mac-side ones."""
     try:
-        health = guest("health", timeout=90)
+        health = sanitize_health(guest("health", timeout=90))
         age = vm_age_check()
         if isinstance(health, dict) and isinstance(health.get("checks"), list) and age:
             health["checks"].append(age)
@@ -362,6 +390,14 @@ def sanitize_item(raw: object) -> dict[str, Any] | None:
     if "release_verdict" in m:  # older agents don't send it; the page then goes by the scan verdict
         m["release_verdict"] = m["release_verdict"] if m["release_verdict"] in RELEASE_VERDICTS else "SUSPICIOUS"
     m["auto_release"] = m.get("auto_release") is not False
+    if m.get("progress") is not None:
+        p = m["progress"] if isinstance(m["progress"], dict) else {}
+        m["progress"] = {
+            **{k: str(v) for k, v in p.items() if isinstance(v, (str, int, float))},
+            "percent": min(count(p.get("percent")), 100),
+            "peers": count(p.get("peers")),
+            "seeding": p.get("seeding") is True,
+        }
     return m
 
 
