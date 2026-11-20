@@ -197,6 +197,71 @@ class LaunchCodes(ServerBase):
         self.assertIn("-H @-", script)  # the token header goes to curl on stdin
 
 
+class LauncherProof(ServerBase):
+    """Audit: any local user could listen on the port while the server was down, and the
+    launcher sent the token to whatever answered /ping."""
+
+    def test_ping_proves_the_server_knows_the_token(self):
+        import hashlib
+        import hmac
+        nonce = "ab" * 16
+        status, _, res = self.request("GET", f"/ping?nonce={nonce}", token=False)
+        self.assertEqual(status, 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/ping?nonce={nonce}")
+        body = conn.getresponse().read().decode()
+        conn.close()
+        self.assertEqual(body, "safetorrent " + hmac.new(self.token.encode(), nonce.encode(), hashlib.sha256).hexdigest())
+        self.assertNotIn(self.token, body)
+
+    def launch(self, port: int, home: str) -> subprocess.CompletedProcess:
+        # A copy of the launcher, so its pkill only looks for a server.py under this temp folder.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (root / "gui").mkdir()
+        shutil.copy(ROOT / "gui" / "launch.sh", root / "gui" / "launch.sh")
+        stub = root / "bin"
+        stub.mkdir()
+        (stub / "open").write_text("#!/bin/sh\necho opened >&2\n")
+        (stub / "open").chmod(0o755)
+        env = dict(os.environ, HOME=home, SAFETORRENT_PORT=str(port), PATH=f"{stub}:/usr/bin:/bin")
+        return subprocess.run(["/bin/bash", str(root / "gui" / "launch.sh")], env=env, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_launcher_never_sends_the_token_to_an_impostor(self):
+        import http.server
+        got = []
+
+        class Impostor(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def handle_one(self):
+                got.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"safetorrent")
+            do_GET = do_POST = handle_one
+        port = free_port()
+        fake = http.server.ThreadingHTTPServer(("127.0.0.1", port), Impostor)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        res = self.launch(port, self.home)  # self.home has this server's real token file
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("won't hand it its key", res.stderr)
+        self.assertNotIn("opened", res.stderr)
+        self.assertTrue(got)  # it did ask
+        for path, headers in got:
+            self.assertEqual(path.split("?")[0], "/ping")
+            self.assertFalse(any(self.token in v for v in headers.values()), headers)
+
+    def test_launcher_uses_a_server_that_proves_itself(self):
+        res = self.launch(self.port, self.home)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("opened", res.stderr)
+
+
 class PageScript(ServerBase):
     def test_script_is_a_file_and_inline_scripts_are_blocked(self):
         status, body, res = self.request("GET", "/app.js", token=False)

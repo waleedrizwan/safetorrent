@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import hmac
 import json
 import os
@@ -747,6 +748,17 @@ def api_session(body: Body) -> dict[str, Any]:
     return {"token": TOKEN}
 
 
+def ping_answer(query: str) -> str:
+    """With ?nonce=<hex>, prove this server knows the token without revealing it, so the
+    launcher only hands the token to SafeTorrent's own server. Any local user can listen
+    on the port while this server is down.
+    """
+    m = re.fullmatch(r"nonce=([0-9a-f]{32,64})", query)
+    if not m:
+        return "safetorrent"
+    return "safetorrent " + hmac.new(TOKEN.encode(), m.group(1).encode(), hashlib.sha256).hexdigest()
+
+
 ROUTES = {
     ("GET", "/api/state"): api_state,
     ("POST", "/api/refresh"): api_refresh,
@@ -810,9 +822,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self, method: str) -> None:
         """Serve one request."""
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/ping":
-            return self.send(200, b"safetorrent", "text/plain")
+            return self.send(200, ping_answer(query).encode(), "text/plain")
         if not self.allowed(path):
             return self.json(403, {"error": "Not allowed. Open SafeTorrent from its app icon."})
         if method == "GET" and path in STATIC:

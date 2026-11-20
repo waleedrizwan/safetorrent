@@ -7,13 +7,36 @@ PORT=${SAFETORRENT_PORT:-8765}
 TOKEN_FILE="$HOME/.config/safetorrent/gui-token"
 LOG="$HOME/Library/Logs/safetorrent-gui.log"
 
+# Whether SafeTorrent's own server is on the port: 0 yes, 1 nothing is listening, 2
+# something is, but it can't prove it knows the token. Any local user can listen on the
+# port while the server is down, so the token goes only to a server that answers a fresh
+# nonce with HMAC(token, nonce). The token is read inside Python, never put in argv.
+server_state() {
+  /usr/bin/python3 -I - "$TOKEN_FILE" "$PORT" <<'PY'
+import hashlib, hmac, secrets, sys, urllib.request
+nonce = secrets.token_hex(16)
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[2]}/ping?nonce={nonce}", timeout=1) as r:
+        answer = r.read(200).decode("ascii", "replace")
+except Exception:
+    sys.exit(1)
+try:
+    token = open(sys.argv[1]).read().strip()
+except OSError:
+    sys.exit(2)
+proof = "safetorrent " + hmac.new(token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+sys.exit(0 if hmac.compare_digest(answer, proof) else 2)
+PY
+}
+
 start_server() {
   mkdir -p "$(dirname "$LOG")"
   nohup /usr/bin/python3 "$ROOT/gui/server.py" >>"$LOG" 2>&1 &
   for _ in $(seq 1 50); do
-    curl -fsS -m 1 "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 && return 0
+    server_state && return 0
     sleep 0.2
   done
+  return 1
 }
 
 # POST to the API with the token. The token never goes on a command line (any local
@@ -28,17 +51,22 @@ launch_code() {
   api /api/launch-code '{}' | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)["code"])'
 }
 
-curl -fsS -m 1 "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 || start_server
-if ! CODE=$(launch_code 2>/dev/null); then
-  # Probably a server from before launch codes, still running: replace it (the VM keeps running).
-  api /api/quit '{"stop_vm": false}' >/dev/null 2>&1 || true
+state=0; server_state || state=$?
+if (( state == 2 )); then
+  # An older SafeTorrent server of ours (from before this check) can't prove itself:
+  # replace it (the VM keeps running). Anything else keeps the token.
+  pkill -u "$(id -u)" -f "$ROOT/gui/server.py" 2>/dev/null \
+    || { echo "Something else is using port $PORT, so SafeTorrent won't hand it its key. Quit it, or set SAFETORRENT_PORT." >&2; exit 1; }
   for _ in $(seq 1 25); do
-    curl -fsS -m 1 "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 || break
+    state=0; server_state || state=$?
+    (( state == 1 )) && break
     sleep 0.2
   done
-  start_server
-  CODE=$(launch_code) || { echo "SafeTorrent's server didn't start; see $LOG" >&2; exit 1; }
 fi
+if (( state != 0 )); then
+  start_server || { echo "SafeTorrent's server didn't start; see $LOG" >&2; exit 1; }
+fi
+CODE=$(launch_code) || { echo "SafeTorrent's server didn't answer; see $LOG" >&2; exit 1; }
 URL="http://127.0.0.1:$PORT/#c=$CODE"
 # A Chromium browser can show it as a standalone app window; otherwise use the default browser.
 for app in "Google Chrome" "Brave Browser" "Microsoft Edge"; do
