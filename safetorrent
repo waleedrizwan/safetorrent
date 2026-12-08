@@ -32,6 +32,7 @@ safetorrent: quarantine, scan, then release torrents
                                    all need it. --again if it's already been copied
   safetorrent resume <id>          continue a stopped download
   safetorrent rescan <id>          scan again (e.g. after `update`)
+  safetorrent lookups <id>         redo the VirusTotal/AI lookups (made from the Mac; keys never enter the VM)
   safetorrent purge <id>|all       delete from quarantine
   safetorrent vpn                  show VPN status and the IP peers see
   safetorrent vpn-import <file>    swap in a new Proton WireGuard file (rolls back if it fails)
@@ -49,9 +50,10 @@ EOF
 load_config() {
   DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents"
   USE_VPN=no
+  VT_KEY="" AI_KEY=""
   if [[ -f "$CONF" ]]; then
     local line
-    line=$(grep -E '^[[:space:]]*(DOWNLOAD_DIR|USE_VPN)=' "$CONF" || true)
+    line=$(grep -E '^[[:space:]]*(DOWNLOAD_DIR|USE_VPN|VT_API_KEY|ANTHROPIC_API_KEY)=' "$CONF" || true)
     while IFS='=' read -r key value; do
       # Same rule as the app and the VM: a quoted value runs to its closing quote;
       # otherwise a comment starts at " #".
@@ -65,6 +67,8 @@ load_config() {
       case "${key// /}" in
         DOWNLOAD_DIR) DOWNLOAD_DIR="$value" ;;
         USE_VPN) USE_VPN="$value" ;;
+        VT_API_KEY) VT_KEY="$value" ;;
+        ANTHROPIC_API_KEY) AI_KEY="$value" ;;
       esac
     done <<< "$line"
   fi
@@ -119,7 +123,8 @@ push() {
   local stage
   stage=$(mktemp -d)
   cp "$ROOT/vm/st-guest.py" "$stage/"
-  [[ -f "$CONF" ]] && cp "$CONF" "$stage/config"
+  # K-1: the API keys stay on the Mac; the VM gets the config without them.
+  [[ -f "$CONF" ]] && { grep -vE '^[[:space:]]*(export[[:space:]]+)?(VT_API_KEY|ANTHROPIC_API_KEY)[[:space:]]*=' "$CONF" > "$stage/config" || true; }
   if [[ -f "$CONF_DIR/wg0.conf" ]]; then cp "$CONF_DIR/wg0.conf" "$stage/"; else touch "$stage/no-vpn-config"; fi
   for extra in "$@"; do cp "$extra" "$stage/"; done
   limactl copy "$stage"/* "$VM:st-in/" >/dev/null
@@ -135,6 +140,20 @@ guest() {
       sudo install -D -m 755 st-in/st-guest.py /opt/safetorrent/st-guest.py && rm st-in/st-guest.py
     fi
     exec sudo python3 /opt/safetorrent/st-guest.py "$@"' st-guest "$@"
+}
+
+# K-1: lookups that need an API key. The VM says which hashes to look up and builds the
+# AI review request; the Mac makes the calls (host/lookups.py checks what the VM asked
+# for) and hands back the answers, which the VM folds into the verdict.
+lookups() {
+  local rid=$1 req ans ai
+  req=$(guest lookups "$rid") || return 1
+  ans=$(VT_API_KEY="$VT_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" vt <<< "$req") || return 1
+  ai=$(guest apply-lookups "$rid" --stage=vt <<< "$ans") || return 1
+  [[ "$ai" == "{}" ]] && return 0
+  echo "AI review of $rid…" >&2
+  ans=$(ANTHROPIC_API_KEY="$AI_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" ai <<< "$ai") || return 1
+  guest apply-lookups "$rid" --stage=ai <<< "$ans" >/dev/null
 }
 
 # Swap in a new WireGuard file; roll back if Proton doesn't accept it.
@@ -236,6 +255,11 @@ release() {
   done
   info=$(guest release-info "$id") || exit 1
   IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
+  if [[ "$status" == scanned && "$rid" =~ ^[0-9a-f]{6,40}$ && ! -s "$HOLD_DIR/$rid" ]]; then
+    lookups "$rid" || die "the VirusTotal/AI lookups for $rid didn't finish; it stays in quarantine"
+    info=$(guest release-info "$id") || exit 1
+    IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
+  fi
   # The VM is untrusted: a compromised one could send ../ in name or rid and write
   # anywhere in your home folder. Check every field before it goes into a Mac path.
   [[ "$rid" =~ ^[0-9a-f]{6,40}$ && "$rid" == "$id"* ]] || die "the VM returned an invalid id; not copying anything"
@@ -269,6 +293,7 @@ release() {
     echo "Updating virus definitions and scanning $rid again before copying…"
     guest refresh-defs || die "couldn't update the virus definitions; $rid stays in quarantine"
     guest rescan "$rid" >/dev/null || die "the rescan of $rid didn't finish; it stays in quarantine"
+    lookups "$rid" || die "the VirusTotal/AI lookups for $rid didn't finish; it stays in quarantine"
     info=$(guest release-info "$id") || exit 1
     local again_verdict; IFS=$'\t' read -r _ _ again_verdict _ _ _ <<< "$info"
     if [[ "$again_verdict" != "$(hold_verdict "$rid")" ]]; then
@@ -387,6 +412,11 @@ cmd_get() {
   info=$(guest release-info "$id")
   IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
   [[ "$status" == scanned ]] || exit 0
+  lookups "$id" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $id"
+  info=$(guest release-info "$id")
+  IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
+  guest report "$id" | sed -n '/^Scan result/,$p'
+  echo
   echo
   if [[ "$verdict" == CLEAN && "$auto" == auto ]]; then
     record_hold "$id" "$verdict"
@@ -457,10 +487,17 @@ main() {
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then
         local info status verdict auto
         info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
+        if [[ "$status" == scanned ]]; then
+          lookups "$1" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $1"
+          info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
+          guest report "$1" | sed -n '/^Scan result/,$p'
+        fi
         if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then
           record_hold "$1" "$verdict"; echo "Clean. Copy it after the hold with: safetorrent release $1"
         fi
       fi ;;
+    lookups) [[ $# -ge 1 ]] || die "usage: safetorrent lookups <id>"
+             ensure_vm; lookups "$1" || die "the VirusTotal/AI lookups for $1 didn't finish" ;;
     doctor)
       if [[ -x /usr/bin/sandbox-exec ]]; then echo "  ✓ Mac: copies out of the VM are unpacked in a sandbox"
       else warn "  ✖ Mac: sandbox-exec is missing, so nothing can be copied out of the VM"; fi

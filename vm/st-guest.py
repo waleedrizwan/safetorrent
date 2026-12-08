@@ -63,7 +63,6 @@ PRE_VERDICT = ["OK", "WARNING", "REJECTED", "REJECTED"]
 SCAN_VERDICT = ["CLEAN", "WARNING", "SUSPICIOUS", "INFECTED"]
 
 DEFAULTS = {
-    "VT_API_KEY": "",
     "VT_MAX_LOOKUPS": "20",
     "USE_VPN": "no",
     "SEED_MINUTES": "0",
@@ -73,8 +72,11 @@ DEFAULTS = {
     "HASHLOOKUP": "yes",
     "DISARM_MEDIA": "yes",
     "AI_REVIEW": "no",
-    "ANTHROPIC_API_KEY": "",
 }
+# K-1: API keys stay on the Mac. A config that still has them (an older Mac side) is
+# stored and read without them; the Mac makes the calls that need them.
+SECRET_KEYS = ("VT_API_KEY", "ANTHROPIC_API_KEY")
+SECRET_LINE = re.compile(r"^\s*(?:export\s+)?(?:" + "|".join(SECRET_KEYS) + r")\s*=")
 
 # ---------------------------------------------------------------- file kinds
 
@@ -564,7 +566,8 @@ def load_config() -> dict:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            cfg[key.strip()] = config_value(value)
+            if key.strip() not in SECRET_KEYS:
+                cfg[key.strip()] = config_value(value)
     return cfg
 
 
@@ -763,7 +766,11 @@ def sync_inbox() -> None:
         src = box / name
         if src.exists():
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copyfile(src, dest)
+            data = src.read_bytes()
+            if name == "config":
+                data = b"".join(ln for ln in data.splitlines(keepends=True)
+                                if not SECRET_LINE.match(ln.decode("utf-8", "replace")))
+            dest.write_bytes(data)
             os.chmod(dest, 0o600)
             src.unlink()
 
@@ -785,10 +792,6 @@ def prepare(cfg: dict) -> str | None:
 
 # ---------------------------------------------------------------- health gate
 
-VT_STATE = STATE_DIR / "vt-state.json"
-EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
-
-
 def firewall_ok(use_vpn: bool) -> bool:
     for binary, private_rules in (("iptables", 5), ("ip6tables", 2)):
         rules = run([binary, "-w", "-S", "ST_OUT"], capture_output=True, text=True).stdout.splitlines()
@@ -805,21 +808,6 @@ def ensure_firewall(use_vpn: bool) -> None:
     # Only rebuild when wrong: rebuilding briefly empties the chain.
     if not firewall_ok(use_vpn):
         apply_firewall(use_vpn)
-
-
-def vt_key_ok(key: str) -> bool | None:
-    """Validate the VirusTotal key at most once a day (uses one lookup)."""
-    fingerprint = hashlib.sha256(key.encode()).hexdigest()
-    if VT_STATE.exists():
-        state = json.loads(VT_STATE.read_text())
-        if state["key"] == fingerprint and time.time() - state["at"] < 86400:
-            return state["ok"]
-    status, _, _ = vt_lookup(EICAR_SHA256, key)
-    if status in ("error", "ratelimit"):
-        return None
-    ok = status in ("found", "unknown")
-    VT_STATE.write_text(json.dumps({"key": fingerprint, "ok": ok, "at": time.time()}))
-    return ok
 
 
 def virusdb_check() -> tuple:
@@ -885,22 +873,6 @@ def check_health(cfg: dict) -> dict:
     add("tools", *tools_check())
     add("yara", *yara_check())
     add("extra_sigs", *extra_signatures_check())
-    if cfg.get("AI_REVIEW", "no").lower() in ("yes", "true", "1") and not cfg.get("ANTHROPIC_API_KEY"):
-        add("ai_review", "warn", "AI review is on but has no API key",
-            "Add ANTHROPIC_API_KEY to ~/.config/safetorrent/config")
-
-    key = cfg["VT_API_KEY"]
-    if not key:
-        add("virustotal", "warn", "VirusTotal isn't set up", "Only ClamAV will check programs and archives", "settings")
-    else:
-        ok = vt_key_ok(key)
-        if ok is False:
-            add("virustotal", "warn", "VirusTotal rejected your API key", "Check the key in settings", "settings")
-        elif ok is None:
-            add("virustotal", "warn", "VirusTotal is unreachable", "Scans will fall back to ClamAV only")
-        else:
-            add("virustotal", "ok", "VirusTotal key works", "Programs and archives get a second opinion")
-
     add("disk", *disk_check(shutil.disk_usage(QUARANTINE).free))
 
     blocked = [c for c in checks if c["state"] == "block"]
@@ -1476,22 +1448,21 @@ VT_TOO_NEW_DAYS = 7     # antivirus engines usually need days to catch up with a
 VT_TOO_OLD_DAYS = 365   # "0 detections" from a scan this old says little about today's signatures
 
 
-def vt_lookup(sha: str, key: str) -> tuple[str, dict | None, dict]:
-    """(status, detection stats, {"first_seen", "last_analysis"} as Unix times when known)."""
-    req = urllib.request.Request(f"https://www.virustotal.com/api/v3/files/{sha}", headers={"x-apikey": key})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            attrs = json.load(r)["data"]["attributes"]
-            stats = attrs["last_analysis_stats"]
-            dates = {k: attrs[f] for k, f in (("first_seen", "first_submission_date"),
-                                               ("last_analysis", "last_analysis_date"))
-                     if isinstance(attrs.get(f), int)}
-            # A file VT has only just received can come back without results yet.
-            return ("found", stats, dates) if isinstance(stats, dict) else ("error", None, {})
-    except urllib.error.HTTPError as e:
-        return {404: "unknown", 401: "badkey", 403: "badkey", 429: "ratelimit"}.get(e.code, "error"), None, {}
-    except (urllib.error.URLError, TimeoutError, KeyError, TypeError, ValueError):
+VT_STATUSES = ("found", "unknown", "badkey", "ratelimit", "error")
+
+
+def vt_answer(results: dict, sha: str) -> tuple[str, dict | None, dict]:
+    """(status, detection stats, {"first_seen", "last_analysis"}) from what the Mac looked up.
+    Anything missing or malformed counts as a failed lookup, which never vouches for a file."""
+    ans = results.get(sha)
+    if not (isinstance(ans, list) and len(ans) == 3 and ans[0] in VT_STATUSES):
         return "error", None, {}
+    status, stats, dates = ans
+    if status == "found" and not (isinstance(stats, dict) and all(isinstance(v, int) for v in stats.values())):
+        return "error", None, {}
+    dates = {k: v for k, v in (dates if isinstance(dates, dict) else {}).items()
+             if k in ("first_seen", "last_analysis") and isinstance(v, (int, float))}
+    return status, stats if status == "found" else None, dates
 
 
 def vt_freshness(kind: str, dates: dict) -> str | None:
@@ -1536,13 +1507,29 @@ def vt_candidates(d: Path) -> list[tuple[int, str, Path, str]]:
     return sorted(candidates)
 
 
-def virustotal(d: Path, cfg: dict, category: str, on_progress=None) -> list[dict]:
-    key = cfg["VT_API_KEY"]
+def vt_wanted(d: Path, cfg: dict) -> list[str]:
+    """The SHA-256s the Mac should look up on VirusTotal, riskiest first."""
+    out: list[str] = []
+    for _r, _rel, path, _kind in vt_candidates(d)[:int(cfg["VT_MAX_LOOKUPS"])]:
+        sha = sha256_file(path)
+        if sha not in out:
+            out.append(sha)
+    return out
+
+
+def vt_pending(d: Path) -> list[dict]:
+    """Stand-ins until the Mac has done the lookups (K-1: the key never enters the VM)."""
+    return [finding(WARN, rel, "not looked up on VirusTotal yet (the Mac does that before copying)",
+                    unvouched=True, vt_pending=True)
+            for _r, rel, _p, kind in vt_candidates(d) if kind == "exec"]
+
+
+def virustotal(d: Path, cfg: dict, category: str, results: dict, nokey: bool) -> list[dict]:
     candidates = vt_candidates(d)
-    if not key:
+    if nokey:
         # Nothing else gives a second opinion on a program, so none is vouched for
         # (hashlookup_vouch() may still recognise some as published software).
-        return [finding(INFO, "", "VirusTotal check skipped (no VT_API_KEY in ~/.config/safetorrent/config)")] + [
+        return [finding(INFO, "", "VirusTotal check skipped (no VT_API_KEY in the Mac's ~/.config/safetorrent/config)")] + [
             finding(WARN, rel, "no second opinion on this program: VirusTotal isn't set up", unvouched=True)
             for _r, rel, _p, kind in candidates if kind == "exec"]
     if not candidates:
@@ -1557,23 +1544,12 @@ def virustotal(d: Path, cfg: dict, category: str, on_progress=None) -> list[dict
     seen: dict[str, tuple[str, dict | None, dict]] = {}
     clean = unknown_other = 0
     todo = candidates[:limit]
-    for n, (_r, rel, path, kind) in enumerate(todo, 1):
-        if on_progress:
-            on_progress(f"VirusTotal lookup {n} of {len(todo)}")
-        else:
-            print(f"\rVirusTotal lookup {n}/{len(todo)}…", end="", flush=True)
+    for _r, rel, path, kind in todo:
         sha = sha256_file(path)
         if sha not in seen:
-            if seen:
-                time.sleep(15.5)  # free API tier: 4 lookups per minute
-            status, stats, dates = vt_lookup(sha, key)
-            if status == "ratelimit":
-                time.sleep(61)
-                status, stats, dates = vt_lookup(sha, key)
-            seen[sha] = (status, stats, dates)
+            seen[sha] = vt_answer(results, sha)
         status, stats, dates = seen[sha]
         if status == "badkey":
-            print()
             return out + [finding(WARN, "", "VirusTotal rejected the API key; check VT_API_KEY")]
         if status in ("error", "ratelimit"):
             out.append(finding(WARN, rel, "VirusTotal lookup failed (network or rate limit)"))
@@ -1597,8 +1573,6 @@ def virustotal(d: Path, cfg: dict, category: str, on_progress=None) -> list[dict
                 out.append(finding(WARN, rel, str(vt_freshness(kind, dates)), unvouched=True))
             else:
                 clean += 1
-    if not on_progress:
-        print("\r" + " " * 40 + "\r", end="")
     if clean:
         out.append(finding(INFO, "", f"{clean} file(s) known to VirusTotal with zero detections"))
     if unknown_other:
@@ -1817,8 +1791,6 @@ def authenticode_vouch(d: Path, findings: list[dict]) -> list[dict]:
 # a few facts about each program. It can spot what no single rule does ("a film whose
 # biggest file is a 300 KB unsigned program"). It can only add warnings: everything it
 # reads was chosen by whoever made the torrent, so nothing it says may clear a file.
-# Plain HTTP (urllib) so the VM agent stays a single file with no PyPI packages.
-AI_URL = "https://api.anthropic.com/v1/messages"
 AI_MODEL = "claude-opus-5-5"
 AI_MAX_FILES = 300
 AI_MAX_FINDINGS = 200
@@ -1865,7 +1837,7 @@ add. If nothing stands out, return no concerns."""
 
 
 def ai_enabled(cfg: dict) -> bool:
-    return cfg.get("AI_REVIEW", "no").lower() in ("yes", "true", "1") and bool(cfg.get("ANTHROPIC_API_KEY"))
+    return cfg.get("AI_REVIEW", "no").lower() in ("yes", "true", "1")
 
 
 def program_facts(d: Path) -> list[dict]:
@@ -1905,21 +1877,11 @@ def ai_request(meta: dict, findings: list[dict], programs: list[dict]) -> dict:
     }
 
 
-def ai_review(meta: dict, findings: list[dict], d: Path, cfg: dict) -> list[dict]:
-    """Findings from Claude's review: warnings and dangers only, never anything that clears a file."""
-    if not ai_enabled(cfg):
-        return []
-    body = json.dumps(ai_request(meta, findings, program_facts(d))).encode()
-    req = urllib.request.Request(AI_URL, data=body, headers={
-        "content-type": "application/json", "x-api-key": cfg["ANTHROPIC_API_KEY"],
-        "anthropic-version": "2026-10-21", "anthropic-beta": "server-side-fallback-2026-07-01"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as r:
-            reply = json.load(r)
-    except urllib.error.HTTPError as e:
-        return [finding(INFO, "", f"AI review didn't run (the API answered {e.code})")]
-    except (OSError, ValueError) as e:
-        return [finding(INFO, "", f"AI review didn't run ({e})")]
+def ai_review(meta: dict, findings: list[dict], d: Path, reply) -> list[dict]:
+    """Findings from Claude's review (sent by the Mac, which holds the key): warnings and
+    dangers only, never anything that clears a file."""
+    if isinstance(reply, dict) and "st_error" in reply:
+        return [finding(INFO, "", f"AI review didn't run ({str(reply['st_error'])[:200]})")]
     if not isinstance(reply, dict) or reply.get("stop_reason") != "end_turn":
         why = reply.get("stop_reason") if isinstance(reply, dict) else "no answer"
         return [finding(INFO, "", f"AI review didn't finish ({why})")]
@@ -2215,20 +2177,10 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked)
     set_phase(d, meta, "YARA rules")
     findings += yara_scan(d)
-    set_phase(d, meta, "VirusTotal lookups")
-    findings += virustotal(d, cfg, category, (lambda msg: set_phase(d, meta, msg)) if quiet else None)
-    if meta.get("sha256"):
-        set_phase(d, meta, "Checking the publisher's checksum")
-        findings += verify_checksum(d, meta["sha256"])
-        trust_checksum(findings)
-    # After the checksum, so only programs nothing else vouched for are checked or looked up.
-    set_phase(d, meta, "Checking Windows signatures")
-    findings += authenticode_vouch(d, findings)
-    set_phase(d, meta, "Known-software lookup (CIRCL hashlookup)")
-    findings += hashlookup_vouch(d, findings, cfg)
-    if ai_enabled(cfg):
-        set_phase(d, meta, "AI review")
-        findings += ai_review(meta, findings, d, cfg)
+    # K-1: VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
+    # until then programs carry a stand-in that keeps them from being called clean.
+    base = json.loads(json.dumps(findings))
+    findings = after_lookups(d, meta, findings + vt_pending(d), cfg)
     set_phase(d, meta, "Recording what was scanned")
     manifest = write_manifest(d)
     level = max_level(findings)
@@ -2238,11 +2190,33 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     # fresh definitions and a rescan (the Mac keeps its own record and enforces it too).
     meta.setdefault("hold_until", int(time.time()) + HOLD_SECONDS)
     meta.update(status="released" if meta.get("released_to") else "scanned", phase="",
-                scan={"verdict": SCAN_VERDICT[level], "findings": findings, "at": now(), "manifest": manifest})
+                scan={"verdict": SCAN_VERDICT[level], "findings": findings, "at": now(), "manifest": manifest,
+                      "base": base, "lookups": "pending"})
     save_meta(d, meta)
     if not quiet:
         print_report(meta)
     return level
+
+
+def after_lookups(d: Path, meta: dict, findings: list[dict], cfg: dict) -> list[dict]:
+    """The checks that vouch for programs, run on everything found so far."""
+    if meta.get("sha256"):
+        set_phase(d, meta, "Checking the publisher's checksum")
+        findings += verify_checksum(d, meta["sha256"])
+        trust_checksum(findings)
+    # After the checksum, so only programs nothing else vouched for are checked or looked up.
+    set_phase(d, meta, "Checking Windows signatures")
+    findings += authenticode_vouch(d, findings)
+    set_phase(d, meta, "Known-software lookup (CIRCL hashlookup)")
+    findings += hashlookup_vouch(d, findings, cfg)
+    return findings
+
+
+def set_findings(d: Path, meta: dict, findings: list[dict], lookups: str) -> None:
+    level = max_level(findings)
+    # "at" stays the scan's time: the files haven't changed, and the app tells scans apart by it.
+    meta["scan"].update(verdict=SCAN_VERDICT[level], findings=findings, lookups=lookups)
+    save_meta(d, meta)
 
 
 def print_report(meta: dict) -> None:
@@ -2613,6 +2587,47 @@ def release_verdict(meta: dict) -> str:
     return v
 
 
+def scanned_meta(item_id: str) -> tuple[Path, dict]:
+    d = item_dir(item_id)
+    meta = load_meta(d)
+    if meta["status"] not in ("scanned", "released") or "base" not in (meta.get("scan") or {}):
+        die("it hasn't been scanned yet (or was scanned by an older version: rescan it)")
+    if is_running(meta, active_units()):
+        die("It's already running (see the GUI, or `safetorrent stop`).")
+    return d, meta
+
+
+def cmd_lookups(args, cfg) -> int:
+    """What the Mac should look up for this scan (K-1: the API keys never enter the VM)."""
+    d, _meta = scanned_meta(args.id)
+    emit({"vt": vt_wanted(d, cfg)})
+    return 0
+
+
+def cmd_apply_lookups(args, cfg) -> int:
+    """Fold in the Mac's answers. --stage=vt reads {"nokey", "results"} and prints the AI
+    review request (or {}); --stage=ai reads the API's reply."""
+    d, meta = scanned_meta(args.id)
+    try:
+        answer = json.loads(sys.stdin.read(8 << 20))
+    except ValueError:
+        die("the Mac's lookup answers couldn't be read")
+    if args.stage == "vt":
+        if not isinstance(answer, dict) or not isinstance(answer.get("results", {}), dict):
+            die("the Mac's lookup answers couldn't be read")
+        base = json.loads(json.dumps(meta["scan"]["base"]))
+        vt = virustotal(d, cfg, meta["category"], answer.get("results", {}), bool(answer.get("nokey")))
+        findings = after_lookups(d, meta, base + vt, cfg)
+        set_findings(d, meta, findings, "ai" if ai_enabled(cfg) else "done")
+        emit(ai_request(meta, findings, program_facts(d)) if ai_enabled(cfg) else {})
+    else:
+        if meta["scan"].get("lookups") != "ai":
+            die("send the VirusTotal answers first")
+        findings = meta["scan"]["findings"]
+        set_findings(d, meta, findings + ai_review(meta, findings, d, answer), "done")
+    return 0
+
+
 def cmd_release_info(args, cfg) -> int:
     meta = load_meta(item_dir(args.id))
     verdict = release_verdict(meta)
@@ -2846,8 +2861,12 @@ def main() -> int:
     rn = sub.add_parser("run")
     rn.add_argument("id")
     rn.add_argument("--scan-only", action="store_true")
-    for name in ("resume", "rescan", "report", "release-info", "manifest", "send", "purge", "stop", "item"):
+    for name in ("resume", "rescan", "report", "release-info", "manifest", "send", "purge", "stop", "item",
+                 "lookups"):
         sub.add_parser(name).add_argument("id")
+    al = sub.add_parser("apply-lookups")
+    al.add_argument("id")
+    al.add_argument("--stage", choices=["vt", "ai"], required=True)
     mr = sub.add_parser("mark-released")
     mr.add_argument("id")
     mr.add_argument("dest")
@@ -2868,6 +2887,7 @@ def main() -> int:
         "resume": cmd_resume, "rescan": cmd_rescan, "report": cmd_report,
         "release-info": cmd_release_info, "manifest": cmd_manifest, "send": cmd_send, "mark-released": cmd_mark_released, "purge": cmd_purge,
         "list": cmd_list, "last": cmd_last, "vpn": cmd_vpn, "update": cmd_update, "refresh-defs": cmd_refresh_defs,
+        "lookups": cmd_lookups, "apply-lookups": cmd_apply_lookups,
     }
     try:
         if os.geteuid() != 0:

@@ -36,7 +36,10 @@ case "$1" in
         n=$(( $(cat "$FAKE_LOG.asked" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.asked"
         if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-2} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
         else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
-      refresh-defs|rescan) echo "$1" >> "$FAKE_LOG.vm" ;;
+      refresh-defs|rescan|vpn) echo "$1" >> "$FAKE_LOG.vm" ;;
+      # K-1: the VM asks for lookups and gets the Mac's answers on stdin.
+      lookups) echo "$1" >> "$FAKE_LOG.vm"; echo "${FAKE_LOOKUPS:-{\"vt\": []\}}" ;;
+      apply-lookups) cat > "$FAKE_LOG.answer"; echo '{}' ;;
       manifest)
         # What the scan saw: FAKE_MANIFEST if given, otherwise the VM's files as they are.
         if [[ -n "${FAKE_MANIFEST:-}" ]]; then cat "$FAKE_MANIFEST"; else /usr/bin/python3 -I -c '
@@ -49,6 +52,7 @@ print(json.dumps({os.path.relpath(os.path.join(d, n), root): [os.path.getsize(os
       mark-released) ;;
       *) echo "unexpected guest call: $*" >&2; exit 9 ;;
     esac ;;
+  copy) mkdir -p "$FAKE_LOG.pushed"; shift; while [[ $# -gt 1 ]]; do cp "$1" "$FAKE_LOG.pushed/"; shift; done ;;
   *) echo "unexpected limactl call: $*" >&2; exit 9 ;;
 esac
 """
@@ -113,7 +117,7 @@ class Release(unittest.TestCase):
 
     def test_rescan_with_fresh_definitions_runs_before_the_copy(self):
         self.release("scanned", "CLEAN")
-        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan"])
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan", "lookups"])
         calls = self.calls()
         rescan = next(i for i, c in enumerate(calls) if "st-guest rescan" in c)
         self.assertFalse(any("st-guest send" in c for c in calls[:rescan]))
@@ -128,7 +132,26 @@ class Release(unittest.TestCase):
     def test_no_wait_skips_only_the_day(self):
         res = self.release("scanned", "CLEAN", "Show", "--no-wait", hold_over=False)
         self.assertNotIn("is held until", res.stderr)
-        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan"])
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(),
+                         ["lookups", "refresh-defs", "rescan", "lookups"])
+
+    def test_api_keys_stay_on_the_mac(self):
+        conf = self.home / ".config" / "safetorrent" / "config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text(f"VT_API_KEY={'a' * 64}\n  export ANTHROPIC_API_KEY='sk-secret'\nSEED_MINUTES=5\n")
+        subprocess.run([str(ROOT / "safetorrent"), "vpn"], env=self.env, capture_output=True, text=True, timeout=30)
+        pushed = Path(str(self.log) + ".pushed") / "config"
+        self.assertEqual(pushed.read_text(), "SEED_MINUTES=5\n")
+        self.assertNotIn("a" * 64, self.log.read_text())  # nor on any command line
+
+    def test_a_vm_asking_for_a_non_hash_is_refused_and_nothing_copied(self):
+        conf = self.home / ".config" / "safetorrent" / "config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text(f"VT_API_KEY={'a' * 64}\n")
+        self.env["FAKE_LOOKUPS"] = '{"vt": ["../../users/me?x="]}'
+        res = self.release("scanned", "CLEAN", hold_over=False)
+        self.assertIn("lookups", res.stderr)
+        self.assert_nothing_copied(res)
 
     def test_warning_needs_force(self):
         res = self.release("scanned", "WARNING")

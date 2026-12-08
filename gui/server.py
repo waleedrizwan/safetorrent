@@ -193,6 +193,7 @@ class State:
     busy: dict = {}              # operation name -> human label
     release_errors: dict = {}    # item id -> message
     auto_released: set = set()
+    looked_up: set = set()
     wake = threading.Event()
 
 
@@ -358,7 +359,14 @@ def items_worker() -> None:
                     threading.Thread(target=refresh_health, daemon=True).start()
                 for m in list(State.items):
                     verdict = (m.get("scan") or {}).get("verdict")
-                    if (m["status"] == "scanned" and verdict == "CLEAN" and m.get("auto_release")
+                    lookups = (m.get("scan") or {}).get("lookups")
+                    # K-1: the Mac makes the VirusTotal/AI calls (the keys never enter the VM).
+                    if m["status"] == "scanned" and lookups in ("pending", "ai"):
+                        key = (m["id"], (m.get("scan") or {}).get("at"))
+                        if key not in State.looked_up:
+                            State.looked_up.add(key)
+                            threading.Thread(target=lambda i=m["id"]: _quiet(cli, "lookups", i), daemon=True).start()
+                    if (m["status"] == "scanned" and verdict == "CLEAN" and lookups == "done" and m.get("auto_release")
                             and m["id"] not in State.auto_released and hold_over(m["id"], verdict)):
                         State.auto_released.add(m["id"])
                         threading.Thread(target=lambda i=m["id"]: _quiet(release, i), daemon=True).start()
