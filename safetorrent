@@ -333,7 +333,7 @@ release() {
   done
   info=$(guest release-info "$id") || exit 1
   IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
-  if [[ "$status" == scanned && "$rid" =~ ^[0-9a-f]{6,40}$ && ! -s "$HOLD_DIR/$rid" ]]; then
+  if [[ "$status" == scanned && "$rid" =~ ^[0-9a-f]{6,40}$ && "$rid" == "$id"* && ! -s "$HOLD_DIR/$rid" ]]; then
     lookups "$rid" || die "the VirusTotal/AI lookups for $rid didn't finish; it stays in quarantine"
     info=$(guest release-info "$id") || exit 1
     IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
