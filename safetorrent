@@ -24,12 +24,13 @@ safetorrent: quarantine, scan, then release torrents
       --no-release     keep it in quarantine even if it's clean
   safetorrent list                 everything in quarantine
   safetorrent report <id>          full scan report
-  safetorrent release <id> [--force] [--again]
+  safetorrent release <id> [--force] [--again] [--no-wait] [--program]
                                    copy to your Mac, a day after the scan and after a rescan
                                    with fresh definitions (--no-wait skips the day).
                                    Only CLEAN copies without --force;
                                    WARNING, UNVOUCHED, UNSCANNED, SUSPICIOUS and INFECTED
-                                   all need it. --again if it's already been copied
+                                   all need it. --again if it's already been copied.
+                                   Programs stay in the VM unless you add --program
   safetorrent resume <id>          continue a stopped download
   safetorrent rescan <id>          scan again (e.g. after `update`)
   safetorrent lookups <id>         redo the VirusTotal/AI lookups (made from the Mac; keys never enter the VM)
@@ -319,13 +320,14 @@ hold_verdict() { local _f v; read -r _f v < "$HOLD_DIR/$1" 2>/dev/null; echo "$v
 when() { date -r "$1" '+%a %H:%M' 2>/dev/null || date -d "@$1" '+%a %H:%M'; }
 
 release() {
-  local id=$1 force="" again="" no_wait="" info rid status verdict auto name _at
+  local id=$1 force="" again="" no_wait="" program="" info rid status verdict auto name _at
   shift
   for opt in "$@"; do
     case "$opt" in
       --force) force=1 ;;
       --again) again=1 ;;
       --no-wait) no_wait=1 ;;
+      --program) program=1 ;;
       *) die "unknown option $opt" ;;
     esac
   done
@@ -420,6 +422,20 @@ release() {
     warn "Copying anyway (--force)."
   elif [[ -n "$held" ]]; then
     printf '%s\n' "$held"
+  fi
+  # After the Mac's own check (which still reports any program a lying VM let through):
+  # programs never leave through a normal release (D-1): found by content as well as
+  # name, they're dropped from the copy and stay in the VM. Everything left loses its
+  # execute bit. With --program, everything is copied, but only a Mach-O file or app
+  # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
+  local mode=hold prc=0
+  [[ -n "$program" ]] && mode=program
+  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
+    /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
+  if (( prc == 3 )); then
+    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
+  elif (( prc != 0 )); then
+    die "couldn't check $rid for programs; not copying anything"
   fi
   # And the verdict still stands: a rescan may have finished while this was copying.
   [[ "$(guest release-info "$id")" == "$info" ]] || die "the scan result changed while copying; not copying anything. Check it with: safetorrent report $rid"

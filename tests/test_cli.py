@@ -288,6 +288,31 @@ class Release(unittest.TestCase):
         self.assertEqual((self.downloads / "movie.mkv").read_text(), "mine")
         self.assertTrue((self.downloads / f"movie [{RID}].mkv").is_file())
 
+    def test_programs_stay_in_the_vm_without_program(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        (self.vm_files / "Show" / "extra.mp4").write_bytes(b"\x7fELF renamed")
+        (self.vm_files / "Show" / "ep1.mkv").chmod(0o755)
+        res = self.release("scanned", "CLEAN", "Show", "--force")  # past the Mac's check, which flags them
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(p.name for p in (self.downloads / "Show").iterdir()), ["ep1.mkv"])
+        self.assertEqual(os.stat(self.downloads / "Show" / "ep1.mkv").st_mode & 0o111, 0)
+
+    def test_all_programs_releases_nothing(self):
+        shutil.rmtree(self.vm_files / "Show")
+        (self.vm_files / "tool").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "tool", "--force")
+        self.assertIn("--program", res.stderr)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any("mark-released" in c for c in self.calls()))
+
+    def test_program_flag_copies_programs_without_exec_unless_trusted(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "Show", "--force", "--program")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        exe = self.downloads / "Show" / "player.exe"
+        self.assertTrue(exe.is_file())
+        self.assertEqual(os.stat(exe).st_mode & 0o111, 0)
+
     def test_only_one_copy_at_a_time(self):
         self.env["FAKE_SLEEP"] = "1"
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, "scanned", "CLEAN", "auto", "Show"])
@@ -414,8 +439,8 @@ class Release(unittest.TestCase):
     def test_every_file_gets_gatekeeper_quarantine_flag(self):
         (self.vm_files / "Show" / "App.app" / "Contents").mkdir(parents=True)
         (self.vm_files / "Show" / "App.app" / "Contents" / "run").write_bytes(b"#!/bin/sh\n")
-        # An unsigned app in a show: the Mac's own check holds it, so force it through.
-        self.assertEqual(self.release("scanned", "CLEAN", "Show", "--force").returncode, 0)
+        # An unsigned app in a show: the Mac's own check holds it, so force it through, programs included.
+        self.assertEqual(self.release("scanned", "CLEAN", "Show", "--force", "--program").returncode, 0)
         dest = self.downloads / "Show"
         paths = [dest, *dest.rglob("*")]
         self.assertGreater(len(paths), 4)
@@ -433,9 +458,15 @@ class Release(unittest.TestCase):
         self.assertIn("your Mac's own check held it back: Show/Codec_Installer.exe:", res.stderr)
         self.assertFalse(any("mark-released" in c for c in self.calls()))
         self.assertEqual(list(self.downloads.iterdir()), [])
+        # --force overrides the check, but the program itself still stays in the VM...
         res = self.release("scanned", "CLEAN", "Show", "--force")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertTrue((self.downloads / "Show" / "Codec_Installer.exe").exists())
+        self.assertFalse((self.downloads / "Show" / "Codec_Installer.exe").exists())
+        # ...unless --program is given too.
+        res = self.release("scanned", "CLEAN", "Show", "--force", "--program", "--again")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(p.name.startswith("Show") and (p / "Codec_Installer.exe").exists()
+                            for p in self.downloads.iterdir()))
 
     def test_rebuild_asks_first(self):
         res = subprocess.run([str(ROOT / "safetorrent"), "rebuild"], env=self.env, capture_output=True, text=True,
