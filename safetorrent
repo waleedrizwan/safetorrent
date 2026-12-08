@@ -260,19 +260,6 @@ release() {
   # Exactly the bytes that were scanned: nothing changed, added or left out since.
   echo "Verifying…"
   /usr/bin/python3 -I "$ROOT/host/verify_manifest.py" "$tmp" "$manifest" || die "not copying anything"
-  # Programs never leave through a normal release (D-1): found by content as well as
-  # name, they're dropped from the copy and stay in the VM. Everything left loses its
-  # execute bit. With --program, everything is copied, but only a Mach-O file or app
-  # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
-  local mode=hold prc=0
-  [[ -n "$program" ]] && mode=program
-  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
-    /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
-  if (( prc == 3 )); then
-    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
-  elif (( prc != 0 )); then
-    die "couldn't check $rid for programs; not copying anything"
-  fi
   # The verdict above came from the VM, and a VM something took over could lie. Check
   # again here with this Mac's own rules and macOS's code-signing tools. Same sandbox:
   # it reads the copy but can't write outside it or use the network.
@@ -286,6 +273,20 @@ release() {
     warn "Copying anyway (--force)."
   elif [[ -n "$held" ]]; then
     printf '%s\n' "$held"
+  fi
+  # After the Mac's own check (which still reports any program a lying VM let through):
+  # programs never leave through a normal release (D-1): found by content as well as
+  # name, they're dropped from the copy and stay in the VM. Everything left loses its
+  # execute bit. With --program, everything is copied, but only a Mach-O file or app
+  # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
+  local mode=hold prc=0
+  [[ -n "$program" ]] && mode=program
+  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
+    /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
+  if (( prc == 3 )); then
+    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
+  elif (( prc != 0 )); then
+    die "couldn't check $rid for programs; not copying anything"
   fi
   # And the verdict still stands: a rescan may have finished while this was copying.
   [[ "$(guest release-info "$id")" == "$info" ]] || die "the scan result changed while copying; not copying anything. Check it with: safetorrent report $rid"
