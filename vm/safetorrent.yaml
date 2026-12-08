@@ -1,7 +1,7 @@
 # Lima VM for safetorrent: an isolated Linux box that downloads and scans
 # torrents. Nothing from the Mac is shared into it; files only move out when
 # the host-side `safetorrent release` copies a scanned download.
-minimumLimaVersion: 2.0.0
+minimumLimaVersion: 2.3.0
 
 base:
 - template:_images/ubuntu-24.04
@@ -12,6 +12,12 @@ memory: 3GiB   # ClamAV needs ~1.5GiB to load its signature database
 disk: 80GiB    # sparse: only uses Mac disk space as downloads fill it
 
 # Isolation: no shared folders, no containers, no SSH agent, no port forwards.
+# Plain mode also leaves out Lima's guest agent; provisioning still runs.
+plain: true
+# The guest can't reach services on the Mac's loopback (the app on 127.0.0.1:8765)
+# through host.lima.internal. Needs vmType vz and Lima 2.3.0.
+networkOpts:
+  hostLoopback: false
 mounts: []
 containerd:
   system: false

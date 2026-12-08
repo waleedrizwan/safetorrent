@@ -33,6 +33,7 @@ safetorrent: quarantine, scan, then release torrents
   safetorrent vpn                  show VPN status and the IP peers see
   safetorrent vpn-import <file>    swap in a new Proton WireGuard file (rolls back if it fails)
   safetorrent health               the safety checks that must pass before downloading
+  safetorrent gate                 the same checks decided on this Mac (VPN, leak test, isolation)
   safetorrent stop <id>            pause a download (also: pause <id>)
   safetorrent gui                  open the web app
   safetorrent update               refresh virus definitions + VM security updates
@@ -45,7 +46,7 @@ EOF
 
 load_config() {
   DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents"
-  USE_VPN=no
+  USE_VPN=yes
   if [[ -f "$CONF" ]]; then
     local line
     line=$(grep -E '^[[:space:]]*(DOWNLOAD_DIR|USE_VPN)=' "$CONF" || true)
@@ -102,8 +103,19 @@ cmd_rebuild() {
   cmd_setup
 }
 
+# Lima 2.3.0 added networkOpts.hostLoopback; without it the VM can reach every service
+# on the Mac's loopback, including the app on 127.0.0.1:8765.
+lima_new_enough() {
+  local v major minor
+  v=$(limactl --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  [[ -n "$v" ]] || return 1
+  IFS=. read -r major minor _ <<< "$v"
+  (( major > 2 || (major == 2 && minor >= 3) ))
+}
+
 ensure_vm() {
   command -v limactl >/dev/null || die "Lima isn't installed. Run: safetorrent setup"
+  lima_new_enough || die "Lima 2.3.0 or later is needed to keep the VM away from your Mac's services. Run: brew upgrade lima"
   case "$(vm_status)" in
     Running) ;;
     Stopped) echo "Starting the safetorrent VM…"; limactl start "$VM" >/dev/null 2>&1 ;;
@@ -306,6 +318,17 @@ release() {
   printf '\033[32mReleased:\033[0m %s\n' "$dest"
 }
 
+# The download gates, decided here rather than by the VM agent: a VM something took over
+# could report itself healthy. `guest vpn` brings the tunnel and firewall up first;
+# gates.py then checks them with raw commands, runs the leak test against this Mac's own
+# public IP, and checks Lima's version and the VM's isolation settings.
+cmd_gate() {
+  ensure_vm; push
+  guest vpn >/dev/null 2>&1 || true
+  echo "Checking the safety gates on your Mac…"
+  /usr/bin/python3 -I "$ROOT/host/gates.py" || die "downloads are blocked until the problems above are fixed"
+}
+
 cmd_get() {
   local src="" args=()
   while [[ $# -gt 0 ]]; do
@@ -319,7 +342,7 @@ cmd_get() {
     shift
   done
   [[ -n "$src" ]] || die 'usage: safetorrent get "<magnet link>" | file.torrent'
-  ensure_vm
+  cmd_gate
 
   local tmp; tmp=$(mktemp -d)
   if [[ "$src" == magnet:* ]]; then
@@ -361,6 +384,7 @@ cmd_setup() {
     bold "Installing Lima (the VM manager)…"
     brew install lima
   fi
+  lima_new_enough || die "Lima 2.3.0 or later is needed. Run: brew upgrade lima"
 
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
   if [[ ! -f "$CONF" ]]; then
@@ -402,6 +426,7 @@ main() {
     report|resume|rescan|purge)
       [[ $# -ge 1 ]] || die "usage: safetorrent $cmd <id>"
       ensure_vm
+      if [[ "$cmd" == resume ]]; then cmd_gate; fi
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then push; fi
       guest "$cmd" "$1"
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then
@@ -420,6 +445,7 @@ main() {
       guest "$cmd" || rc=$?
       vm_age_note
       exit "$rc" ;;
+    gate) cmd_gate ;;
     rebuild) cmd_rebuild "$@" ;;
     vpn-import) cmd_vpn_import "$@" ;;
     stop-download|pause) ensure_vm; guest stop "${1:?usage: safetorrent $cmd <id>}" ;;

@@ -336,6 +336,24 @@ class AddTorrent(ServerBase):
         self.assertIn("blocked", data["error"])
         self.push.assert_not_called()
 
+    def test_mac_gate_failure_refuses_even_when_vm_says_healthy(self):
+        # The VM agent's health says all is well; the Mac's own gate disagrees and wins.
+        self.srv.State.health = {"blocked": False, "checks": []}
+        self.cli.side_effect = self.srv.ApiError("downloads are blocked until the problems above are fixed")
+        self.guest.return_value = dict(self.META_OK)
+        status, data, _ = self.request("POST", "/api/add", {"magnet": "magnet:?xt=urn:btih:" + "a" * 40})
+        self.assertEqual(status, 400)
+        self.assertIn("blocked", data["error"])
+        self.push.assert_not_called()
+        self.guest.assert_not_called()
+        self.assertEqual(self.cli.call_args[0][0], "gate")
+
+    def test_mac_gate_failure_refuses_start(self):
+        self.cli.side_effect = self.srv.ApiError("leak test failed")
+        status, _, _ = self.request("POST", "/api/items/abcdef0123/start", {})
+        self.assertEqual(status, 400)
+        self.guest.assert_not_called()
+
     def test_rejects_non_magnet(self):
         for text in ("http://evil/x.torrent", "javascript:alert(1)", ""):
             status, _, _ = self.request("POST", "/api/add", {"magnet": text})

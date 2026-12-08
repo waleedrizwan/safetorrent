@@ -20,6 +20,7 @@ RID = "abcdef0123"
 FAKE_LIMACTL = r"""#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
+  --version) echo "limactl version ${FAKE_LIMA_VERSION:-2.3.0}" ;;
   list) echo Running ;;
   shell)
     while [[ "$1" != st-guest ]]; do shift; done; shift
@@ -92,6 +93,13 @@ class Release(unittest.TestCase):
         self.assertEqual((self.downloads / "Show" / "ep1.mkv").read_bytes()[:4], b"\x1a\x45\xdf\xa3")
         self.assertTrue(any(f"mark-released {RID} {self.downloads / 'Show'}" in c for c in self.calls()))
         self.assertEqual([p.name for p in self.downloads.iterdir()], ["Show"])  # no staging folder or lock left
+
+    def test_old_lima_refuses_before_touching_the_vm(self):
+        self.env["FAKE_LIMA_VERSION"] = "2.2.1"
+        res = self.release("scanned", "CLEAN")
+        self.assertIn("Lima 2.3.0", res.stderr)
+        self.assert_nothing_copied(res)
+        self.assertFalse(any("shell" in c for c in self.calls()))
 
     def test_warning_is_allowed_when_asked(self):
         self.assertEqual(self.release("scanned", "WARNING").returncode, 0)

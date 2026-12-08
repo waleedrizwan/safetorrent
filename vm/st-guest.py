@@ -879,7 +879,8 @@ def check_health(cfg: dict) -> dict:
                 add("vpn", "block", "Proton VPN isn't passing traffic", VPN_EXPIRED_HELP, "import_vpn")
     else:
         vpn_down()
-        add("vpn", "warn", "VPN is off", "Other people in the torrent can see your real IP address", "enable_vpn")
+        add("vpn", "block", "VPN is off", "Downloads need the VPN: other people in the torrent would see your real IP "
+            "address", "enable_vpn")
 
     add("virusdb", *virusdb_check())
     add("tools", *tools_check())

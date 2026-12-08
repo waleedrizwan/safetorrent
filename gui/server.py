@@ -142,7 +142,7 @@ def public_settings() -> dict:
     return {
         "vt_key_set": bool(key),
         "vt_key_hint": ("…" + key[-4:]) if key else "",
-        "use_vpn": cfg.get("USE_VPN", "no").lower() in ("yes", "true", "1"),
+        "use_vpn": cfg.get("USE_VPN", "yes").lower() in ("yes", "true", "1"),
         "vpn_config_present": (CONF_DIR / "wg0.conf").exists(),
         "download_dir": cfg.get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents"),
         "seed_minutes": cfg.get("SEED_MINUTES", "0"),
@@ -399,6 +399,15 @@ def api_state(_body) -> dict:
         }
 
 
+def mac_gate() -> None:
+    """The download gates decided on the Mac (host/gates.py via `safetorrent gate`), not
+    by the VM agent, whose health answer a compromised VM could fake. Raises if any fail."""
+    try:
+        cli("gate", timeout=300)
+    except subprocess.TimeoutExpired:
+        raise ApiError("The safety checks took too long; downloads are blocked.") from None
+
+
 def api_add(body) -> dict:
     if State.health and State.health.get("blocked"):
         raise ApiError("Downloads are blocked until the safety checks pass.")
@@ -415,6 +424,7 @@ def api_add(body) -> dict:
             raise ApiError("That .torrent file couldn't be read.") from None
     else:
         raise ApiError("Paste a magnet link or choose a .torrent file.")
+    mac_gate()  # fetching the file list already talks to peers
     stage = Path(tempfile.mkdtemp())
     path = stage / ("src-" + secrets.token_hex(6) + suffix)
     path.write_bytes(data)
@@ -445,6 +455,7 @@ def item_action(item_id: str, action: str, body) -> dict:
     if not re.fullmatch(r"[0-9a-f]{6,40}", item_id):
         raise ApiError("Unknown download.")
     if action == "start":
+        mac_gate()
         guest("start", item_id, *(["--force"] if body.get("force") else []))
     elif action == "scan":
         guest("start", item_id, "--scan-only")

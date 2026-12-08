@@ -9,9 +9,10 @@ VT_MAX_LOOKUPS=20
 # knows published software (NSRL) and some known malware. Sends those files' SHA-1s.
 HASHLOOKUP=yes
 
-# Route torrent traffic through WireGuard with a kill switch.
-# Put your config at ~/.config/safetorrent/wg0.conf first (see README).
-USE_VPN=no
+# Route torrent traffic through WireGuard with a kill switch. Required: downloads are
+# refused while this is off. `safetorrent vpn-import <file>` installs the config and
+# switches it on.
+USE_VPN=yes
 
 # Where clean downloads are copied on your Mac.
 DOWNLOAD_DIR=~/Downloads/SafeTorrents
