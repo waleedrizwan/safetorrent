@@ -2154,6 +2154,9 @@ def disarm(d: Path, on_progress=lambda _msg: None) -> list[dict]:
     return out
 
 
+HOLD_SECONDS = 24 * 3600
+
+
 def write_manifest(d: Path) -> str:
     """Size and SHA-256 of every file that was scanned, so the Mac can check that what
     it received is exactly that. Root's, in root's folder. Returns its own SHA-256."""
@@ -2231,6 +2234,9 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     level = max_level(findings)
     # A rescan of something already copied keeps it "released": rescanning must not
     # make it look new and get it copied again.
+    # S-3: nothing CLEAN is copied until a day after the first scan, and then only after
+    # fresh definitions and a rescan (the Mac keeps its own record and enforces it too).
+    meta.setdefault("hold_until", int(time.time()) + HOLD_SECONDS)
     meta.update(status="released" if meta.get("released_to") else "scanned", phase="",
                 scan={"verdict": SCAN_VERDICT[level], "findings": findings, "at": now(), "manifest": manifest})
     save_meta(d, meta)
@@ -2712,6 +2718,22 @@ def cmd_vpn(args, cfg) -> int:
     return 0
 
 
+def cmd_refresh_defs(args, cfg) -> int:
+    """Fresh ClamAV definitions and rules just before a held download's final rescan."""
+    run(["systemctl", "stop", "clamav-freshclam"])
+    res = run(["freshclam", "--quiet"])
+    run(["systemctl", "start", "clamav-freshclam"])
+    problems = [p for p in (update_extra_signatures(), update_yara_rules()) if p]
+    if res.returncode not in (0, 1):
+        die("freshclam couldn't update the virus definitions")
+    ok, title, detail = virusdb_check()[:3]
+    if ok == "block":
+        die(f"{title}: {detail}")
+    for p in problems:
+        print(paint(p, "33"))
+    return 0
+
+
 def cmd_update(args, cfg) -> int:
     print("Updating virus definitions…", flush=True)
     run(["systemctl", "stop", "clamav-freshclam"])
@@ -2829,7 +2851,7 @@ def main() -> int:
     mr = sub.add_parser("mark-released")
     mr.add_argument("id")
     mr.add_argument("dest")
-    for name in ("list", "items", "last", "vpn", "update", "health", "doctor"):
+    for name in ("list", "items", "last", "vpn", "update", "health", "doctor", "refresh-defs"):
         sub.add_parser(name)
     dp = sub.add_parser("disarm-pdf")
     dp.add_argument("src")
@@ -2845,7 +2867,7 @@ def main() -> int:
         "items": cmd_items, "item": cmd_item, "health": cmd_health, "doctor": cmd_health,
         "resume": cmd_resume, "rescan": cmd_rescan, "report": cmd_report,
         "release-info": cmd_release_info, "manifest": cmd_manifest, "send": cmd_send, "mark-released": cmd_mark_released, "purge": cmd_purge,
-        "list": cmd_list, "last": cmd_last, "vpn": cmd_vpn, "update": cmd_update,
+        "list": cmd_list, "last": cmd_last, "vpn": cmd_vpn, "update": cmd_update, "refresh-defs": cmd_refresh_defs,
     }
     try:
         if os.geteuid() != 0:

@@ -31,10 +31,12 @@ case "$1" in
         sleep "${FAKE_SLEEP:-0}"
         if [[ -n "${FAKE_TAR:-}" ]]; then cat "$FAKE_TAR"; else COPYFILE_DISABLE=1 tar -C "$FAKE_VM_FILES" -cf - .; fi ;;
       release-info)
-        # A second answer, if set, plays a rescan that finished while copying.
-        if [[ -n "${FAKE_RELEASE_INFO2:-}" && -e "$FAKE_LOG.asked" ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
-        else printf '%s\n' "$FAKE_RELEASE_INFO"; fi
-        touch "$FAKE_LOG.asked" ;;
+        # A second answer, if set, plays a rescan that finished after the Nth question
+        # (default 2: the first look, then the check after the pre-copy rescan).
+        n=$(( $(cat "$FAKE_LOG.asked" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.asked"
+        if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-2} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
+        else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
+      refresh-defs|rescan) echo "$1" >> "$FAKE_LOG.vm" ;;
       manifest)
         # What the scan saw: FAKE_MANIFEST if given, otherwise the VM's files as they are.
         if [[ -n "${FAKE_MANIFEST:-}" ]]; then cat "$FAKE_MANIFEST"; else /usr/bin/python3 -I -c '
@@ -72,7 +74,15 @@ class Release(unittest.TestCase):
                     # Terminal's default. macOS's bash 3.2 reads "$var…" as one long name under UTF-8.
                     "LC_ALL": "en_US.UTF-8"}
 
-    def release(self, status, verdict, name="Show", *args, auto="auto"):
+    def expired_hold(self, verdict):
+        """The 24-hour hold (S-3) as already over, for the verdict the VM reports."""
+        holds = self.home / ".config" / "safetorrent" / "holds"
+        holds.mkdir(parents=True, exist_ok=True)
+        (holds / RID).write_text(f"0 {verdict}\n")
+
+    def release(self, status, verdict, name="Show", *args, auto="auto", hold_over=True):
+        if hold_over:
+            self.expired_hold(verdict)
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, status, verdict, auto, name])
         return subprocess.run([str(ROOT / "safetorrent"), "release", RID, *args], env=self.env,
                               capture_output=True, text=True, timeout=30)
@@ -92,6 +102,33 @@ class Release(unittest.TestCase):
         self.assertEqual((self.downloads / "Show" / "ep1.mkv").read_bytes()[:4], b"\x1a\x45\xdf\xa3")
         self.assertTrue(any(f"mark-released {RID} {self.downloads / 'Show'}" in c for c in self.calls()))
         self.assertEqual([p.name for p in self.downloads.iterdir()], ["Show"])  # no staging folder or lock left
+
+    def test_fresh_download_is_held_for_a_day(self):
+        res = self.release("scanned", "CLEAN", hold_over=False)
+        self.assertIn("is held until", res.stderr)
+        self.assert_nothing_copied(res)
+        hold = (self.home / ".config" / "safetorrent" / "holds" / RID).read_text().split()
+        self.assertEqual(hold[1], "CLEAN")
+        self.assertAlmostEqual(int(hold[0]), __import__("time").time(), delta=60)
+
+    def test_rescan_with_fresh_definitions_runs_before_the_copy(self):
+        self.release("scanned", "CLEAN")
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan"])
+        calls = self.calls()
+        rescan = next(i for i, c in enumerate(calls) if "st-guest rescan" in c)
+        self.assertFalse(any("st-guest send" in c for c in calls[:rescan]))
+
+    def test_changed_verdict_on_the_rescan_blocks(self):
+        self.env["FAKE_INFO2_AFTER"] = "1"
+        self.env["FAKE_RELEASE_INFO2"] = "\t".join([RID, "scanned", "SUSPICIOUS", "auto", "Show", "later"])
+        res = self.release("scanned", "CLEAN")
+        self.assertIn("changed", res.stderr)
+        self.assert_nothing_copied(res)
+
+    def test_no_wait_skips_only_the_day(self):
+        res = self.release("scanned", "CLEAN", "Show", "--no-wait", hold_over=False)
+        self.assertNotIn("is held until", res.stderr)
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan"])
 
     def test_warning_needs_force(self):
         res = self.release("scanned", "WARNING")
@@ -247,6 +284,7 @@ class Release(unittest.TestCase):
         conf = self.home / ".config" / "safetorrent"
         conf.mkdir(parents=True)
         (conf / "config").write_text("DOWNLOAD_DIR=Downloads/Here\n")
+        self.expired_hold("CLEAN")
         res = subprocess.run([str(ROOT / "safetorrent"), "release", RID], env=dict(
             self.env, FAKE_RELEASE_INFO="\t".join([RID, "scanned", "CLEAN", "auto", "Show"])),
             cwd=self.tmp, capture_output=True, text=True, timeout=30)
