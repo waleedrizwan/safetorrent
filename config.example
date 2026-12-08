@@ -16,8 +16,11 @@ USE_VPN=yes
 # The only DNS server the VM may use, reached through the VPN tunnel (an IPv4 address).
 DNS_RESOLVER=1.1.1.1
 
-# Where clean downloads are copied on your Mac.
-DOWNLOAD_DIR=~/Downloads/SafeTorrents
+# Where clean downloads are copied on your Mac (an external drive works too, e.g.
+# /Volumes/MySSD/SafeTorrents.noindex). Keep the .noindex ending: Spotlight then
+# doesn't open and index what's released. The drive must keep extended attributes
+# (APFS or HFS+), or the quarantine flag can't be set and nothing is released.
+DOWNLOAD_DIR=~/Downloads/SafeTorrents.noindex
 
 # Minutes to keep seeding after a download finishes (0 = stop immediately).
 SEED_MINUTES=0
