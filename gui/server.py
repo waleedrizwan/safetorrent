@@ -144,13 +144,13 @@ def public_settings() -> dict:
         "vt_key_hint": ("…" + key[-4:]) if key else "",
         "use_vpn": cfg.get("USE_VPN", "no").lower() in ("yes", "true", "1"),
         "vpn_config_present": (CONF_DIR / "wg0.conf").exists(),
-        "download_dir": cfg.get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents"),
+        "download_dir": cfg.get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents.noindex"),
         "seed_minutes": cfg.get("SEED_MINUTES", "0"),
     }
 
 
 def download_dir() -> Path:
-    raw = read_config().get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents")
+    raw = read_config().get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents.noindex")
     return Path(os.path.expanduser(raw))
 
 
@@ -491,7 +491,7 @@ def api_settings(body) -> dict:
         if not d or d.splitlines() != [d] or any(ord(c) < 32 or ord(c) == 127 for c in d):
             raise ApiError("Choose a folder for finished downloads.")
         if not (d.startswith("/") or d == "~" or d.startswith("~/")):
-            raise ApiError("Use a full path for the downloads folder, like ~/Downloads/SafeTorrents.")
+            raise ApiError("Use a full path for the downloads folder, like ~/Downloads/SafeTorrents.noindex.")
         updates["DOWNLOAD_DIR"] = d
     if "seed_minutes" in body:
         try:

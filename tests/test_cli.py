@@ -66,7 +66,7 @@ class Release(unittest.TestCase):
         (self.vm_files / "Show").mkdir(parents=True)
         (self.vm_files / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         self.log = self.tmp / "limactl.log"
-        self.downloads = self.home / "Downloads" / "SafeTorrents"
+        self.downloads = self.home / "Downloads" / "SafeTorrents.noindex"
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
                     "FAKE_LOG": str(self.log), "FAKE_VM_FILES": str(self.vm_files),
                     # Terminal's default. macOS's bash 3.2 reads "$var…" as one long name under UTF-8.
@@ -95,6 +95,10 @@ class Release(unittest.TestCase):
 
     def test_warning_is_allowed_when_asked(self):
         self.assertEqual(self.release("scanned", "WARNING").returncode, 0)
+
+    def test_default_destination_is_noindex(self):
+        self.assertIn('DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents.noindex"', (ROOT / "safetorrent").read_text())
+        self.assertIn("DOWNLOAD_DIR=~/Downloads/SafeTorrents.noindex\n", (ROOT / "config.example").read_text())
 
     def test_bad_verdicts_need_force(self):
         for verdict in ("SUSPICIOUS", "INFECTED", "-"):
