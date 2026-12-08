@@ -1169,10 +1169,8 @@ def extract_archives(d: Path, files: list[tuple[str, int]], root: Path, cfg: dic
                 out.append(finding(WARN, rel, "archive couldn't be fully extracted (damaged or unsupported); only partly scanned",
                                    unscanned=True))
         inner = walk_files(dest)
-        inner_rel = [(str(Path(rel + ".d") / p), s) for p, s in inner]
-        out += check_names(inner_rel, inner_category, inner=True)
-        for p, _s in inner:
-            out += sniff(str(Path(rel + ".d") / p), read_head(dest / p), inner_category)
+        if inner:
+            out += inspect_unprivileged(dest, inner_category, "", d.name, inner=True, prefix=rel + ".d")
         if depth < 2:
             nested = extract_archives(d, inner, dest, cfg, inner_category, depth + 1)
             for f in nested:
@@ -1422,6 +1420,121 @@ def yara_check() -> tuple:
     if age > YARA_MAX_AGE_DAYS:
         return "warn", "YARA rules are out of date", f"Last updated {age:.0f} days ago", "update"
     return "ok", "YARA rules are current", "Updated today" if age < 1 else f"Updated {age:.0f} day(s) ago"
+
+
+# ---------------------------------------------------------------- unprivileged parsing
+#
+# Root never parses torrent data or file contents itself (V-2). These steps run as the
+# torrent user, offline and sandboxed, and print one JSON document; root only checks
+# that document against a strict shape before using it.
+
+FINDING_FLAGS = {"unscanned", "unvouched", "encrypted"}
+MAX_JSON_BYTES = 64 * 1024**2
+MAX_TORRENT_BYTES = 64 * 1024**2
+
+
+def cmd_parse_torrent(args, _cfg) -> int:
+    with open_nofollow(Path(args.file)) as fh:
+        data = fh.read(MAX_TORRENT_BYTES + 1)
+    if len(data) > MAX_TORRENT_BYTES:
+        print(json.dumps({"error": "the .torrent file is too big"}))
+        return 0
+    try:
+        info = parse_torrent(data)
+    except ValueError as e:
+        print(json.dumps({"error": str(e)}))
+        return 0
+    print(json.dumps({**info, "files": [[p, s] for p, s in info["files"]],
+                      "category": detect_category(info["files"], info["name"])}))
+    return 0
+
+
+def cmd_inspect(args, _cfg) -> int:
+    """Name and content-type rules for every file under root (heads read as this user)."""
+    root = Path(args.root)
+    files = walk_files(root)
+    shown_as = [(str(Path(args.prefix) / p) if args.prefix else p, s) for p, s in files]
+    findings = check_names(shown_as, args.category, args.name, inner=args.inner)
+    for (rel, _s), (as_rel, _) in zip(files, shown_as):
+        try:
+            findings += sniff(as_rel, read_head(root / rel), args.category)
+        except OSError:
+            findings.append(finding(DANGER, as_rel, "couldn't be read to check what it really is"))
+    print(json.dumps({"findings": findings}))
+    return 0
+
+
+def unprivileged(sub: list[str], kind: str, item_id: str = "") -> dict:
+    """Run one of the parsing steps above as the torrent user; its JSON answer."""
+    res = run_step(["/usr/bin/python3", "-I", str(AGENT), *sub], step_unit(kind, item_id), "RuntimeMaxSec=600",
+                   *offline_sandbox("1G"), capture_output=True, text=True, errors="replace")
+    lines = (res.stdout or "").strip().splitlines()
+    if res.returncode != 0 or not lines or len(res.stdout) > MAX_JSON_BYTES:
+        why = ((res.stderr or "").strip().splitlines() or [f"exit code {res.returncode}"])[-1][:200]
+        raise ValueError(f"the {kind} step failed ({why})")
+    try:
+        out = json.loads(lines[-1])
+    except ValueError:
+        raise ValueError(f"the {kind} step's answer couldn't be read") from None
+    if not isinstance(out, dict):
+        raise ValueError(f"the {kind} step's answer has the wrong shape")
+    return out
+
+
+def checked_findings(value) -> list[dict]:
+    if not isinstance(value, list):
+        raise ValueError("findings aren't a list")
+    out = []
+    for f in value:
+        if not (isinstance(f, dict) and type(f.get("level")) is int and INFO <= f["level"] <= INFECTED
+                and isinstance(f.get("path"), str) and isinstance(f.get("msg"), str)
+                and set(f) - {"level", "path", "msg"} <= FINDING_FLAGS
+                and all(f[k] is True for k in set(f) & FINDING_FLAGS)):
+            raise ValueError("a finding has the wrong shape")
+        out.append(f)
+    return out
+
+
+def checked_torrent(value: dict) -> dict:
+    files = value.get("files")
+    ok = (isinstance(value.get("name"), str) and isinstance(value.get("infohash"), str)
+          and re.fullmatch(r"[0-9a-f]{40}", value["infohash"]) is not None
+          and isinstance(value.get("category"), str) and value["category"] in ("media", "software", "docs", "iso")
+          and isinstance(value.get("private"), bool) and isinstance(files, list)
+          and all(isinstance(f, list) and len(f) == 2 and isinstance(f[0], str) and type(f[1]) is int and f[1] >= 0
+                  for f in files)
+          and type(value.get("total")) is int and value["total"] == sum(f[1] for f in files))
+    if not ok or not isinstance(files, list):
+        raise ValueError("not a valid .torrent file (the parser's answer has the wrong shape)")
+    return {**value, "files": [(p, sz) for p, sz in files]}
+
+
+def parse_torrent_unprivileged(data: bytes, item_hint: str = "") -> dict:
+    """parse_torrent(), as the torrent user, on a root-written copy it can only read."""
+    work = Path(tempfile.mkdtemp(prefix="parse-", dir=STATE_DIR))
+    try:
+        os.chmod(work, 0o755)
+        src = work / "source.torrent"
+        src.write_bytes(data)
+        os.chmod(src, 0o644)
+        out = unprivileged(["parse-torrent", f"--file={src}"], "parse", item_hint)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if "error" in out:
+        raise ValueError(str(out["error"])[:300])
+    return checked_torrent(out)
+
+
+def inspect_unprivileged(root: Path, category: str, name: str, item_id: str, inner: bool = False,
+                         prefix: str = "") -> list[dict]:
+    if not walk_files(root):  # nothing to read: the name rules alone (no content to parse)
+        return check_names([], category, name, inner=inner)
+    sub = ["inspect", f"--root={root}", f"--category={category}", f"--name={name}",
+           *(["--inner"] if inner else []), *([f"--prefix={prefix}"] if prefix else [])]
+    try:
+        return checked_findings(unprivileged(sub, "inspect", item_id).get("findings"))
+    except ValueError as e:
+        return [finding(DANGER, prefix, f"couldn't check file names and types ({e})", unscanned=True)]
 
 
 def cmd_yara_scan(args, _cfg) -> int:
@@ -2188,11 +2301,9 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     files = walk_files(d / "files")
     category = meta["category"]
     set_phase(d, meta, "Checking what each file really is")
-    findings = check_names(files, category, meta["name"]) + list(meta.get("disarm_findings", []))
+    findings = inspect_unprivileged(d / "files", category, meta["name"], d.name) + list(meta.get("disarm_findings", []))
     findings += [finding(DANGER, rel, "symlink or special file: not scanned, and won't be copied to your Mac")
                  for rel in special_entries(d / "files")]
-    for rel, _ in files:
-        findings += sniff(rel, read_head(d / "files" / rel), category)
     set_phase(d, meta, "Unpacking archives")
     findings += extract_archives(d, files, d / "files", cfg, category)
     findings += packed_programs(d)
@@ -2266,7 +2377,10 @@ def precheck(src: Path, cfg: dict, category: str | None, sha256: str | None,
         data = obtain_torrent(src, cfg)
     finally:
         src.unlink(missing_ok=True)
-    info = parse_torrent(data)
+    try:
+        info = parse_torrent_unprivileged(data)
+    except ValueError as e:
+        die(str(e))
     item_id = info["infohash"][:10]
     d = QUARANTINE / item_id
     (QUARANTINE / ".last").write_text(item_id)
@@ -2277,7 +2391,8 @@ def precheck(src: Path, cfg: dict, category: str | None, sha256: str | None,
     if sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", sha256.strip()):
         die("that checksum isn't a SHA-256 (64 hex characters)")
     auto_category = category is None
-    category = category or detect_category(info["files"], info["name"])
+    category = category or info["category"]
+    # Names only (sizes and strings the parser already checked): no torrent bytes are read here.
     findings = check_names(info["files"], category, info["name"])
     level = max_level(findings)
     d.mkdir(mode=0o755, exist_ok=True)  # root's: only files/ is the torrent user's
@@ -2788,7 +2903,8 @@ def secure_layout() -> None:
             run(["chown", "-R", "--no-dereference", "root:root", str(d / "files")])
 
 
-UNPRIVILEGED = {"yara-scan": cmd_yara_scan, "disarm-pdf": cmd_disarm_pdf}
+UNPRIVILEGED = {"yara-scan": cmd_yara_scan, "disarm-pdf": cmd_disarm_pdf, "parse-torrent": cmd_parse_torrent,
+                "inspect": cmd_inspect}
 
 
 def agent_readable() -> None:
@@ -2834,11 +2950,22 @@ def main() -> int:
     dp = sub.add_parser("disarm-pdf")
     dp.add_argument("src")
     dp.add_argument("dest")
+    pt = sub.add_parser("parse-torrent")
+    pt.add_argument("--file", required=True)
+    ins = sub.add_parser("inspect")
+    ins.add_argument("--root", required=True)
+    ins.add_argument("--category", required=True, choices=["media", "software", "docs", "iso"])
+    ins.add_argument("--name", default="")
+    ins.add_argument("--inner", action="store_true")
+    ins.add_argument("--prefix", default="")
     ys = sub.add_parser("yara-scan")
     ys.add_argument("rules")
     ys.add_argument("roots", nargs="+")
     args = p.parse_args()
     if args.cmd in UNPRIVILEGED:  # run by root as the torrent user, on hostile files: no root setup
+        if os.geteuid() == 0 and args.cmd in ("parse-torrent", "inspect"):
+            print(json.dumps({"error": "parsing steps never run as root"}))
+            return 1
         return UNPRIVILEGED[args.cmd](args, {})
     handlers = {
         "get": cmd_get, "add": cmd_add, "start": cmd_start, "run": cmd_run, "stop": cmd_stop,
