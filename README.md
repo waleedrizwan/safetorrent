@@ -55,6 +55,7 @@ safetorrent get <magnet|file.torrent>   download, scan, release
 safetorrent list                        what's in quarantine
 safetorrent report <id>                 why it got the verdict it did
 safetorrent release <id> [--force]      copy to your Mac (see verdicts below)
+safetorrent release <id> --program      also copy programs (normally kept in the VM)
 safetorrent purge <id|all>              delete from the VM
 safetorrent health                      are the safety checks green (VM's view)
 safetorrent gate                        the same checks, decided on the Mac
@@ -79,6 +80,20 @@ safetorrent rebuild                     fresh VM (do it monthly; empties quarant
 `--force` is an override, not a second opinion: only use it when you trust
 where the file came from. The Mac's own re-check can also hold a download back,
 which `--force` overrides too.
+
+## Programs stay in the VM
+
+A normal `release` never copies a program: apps, installers, disk images, scripts
+and Windows, Linux or Mac executables, recognised by what they contain, not
+just their names. They're listed and left in the VM, and nothing that is copied
+keeps an execute bit. To take programs out on purpose:
+
+```
+safetorrent release <id> --program
+```
+
+Even then, only a Mac app or program that Apple's `codesign` and Gatekeeper
+both accept stays executable.
 
 ## Where released files go
 
