@@ -25,7 +25,9 @@ safetorrent: quarantine, scan, then release torrents
   safetorrent list                 everything in quarantine
   safetorrent report <id>          full scan report
   safetorrent release <id> [--force] [--again]
-                                   copy to your Mac. Only CLEAN copies without --force;
+                                   copy to your Mac, a day after the scan and after a rescan
+                                   with fresh definitions (--no-wait skips the day).
+                                   Only CLEAN copies without --force;
                                    WARNING, UNVOUCHED, UNSCANNED, SUSPICIOUS and INFECTED
                                    all need it. --again if it's already been copied
   safetorrent resume <id>          continue a stopped download
@@ -273,13 +275,38 @@ safe_name() {
   [[ -n "$1" && ${#1} -le 255 && "$1" != */* && "$1" != .* && "$1" != *[[:cntrl:]]* ]]
 }
 
+# S-3: a download is copied no sooner than a day after the Mac first saw its scan, and
+# only after fresh definitions and a rescan give the same verdict. Recorded on the Mac
+# (the VM's own hold_until is only informational): "<first seen epoch> <verdict>".
+HOLD_SECONDS=86400
+HOLD_DIR="$CONF_DIR/holds"
+
+record_hold() {
+  local rid=$1 verdict=$2
+  mkdir -p "$HOLD_DIR"; chmod 700 "$HOLD_DIR"
+  [[ -s "$HOLD_DIR/$rid" ]] || printf '%s %s\n' "$(date +%s)" "$verdict" > "$HOLD_DIR/$rid"
+}
+
+# Prints the epoch the hold ends; fails if the record is unreadable.
+hold_ends() {
+  local first _v
+  read -r first _v < "$HOLD_DIR/$1" 2>/dev/null || return 1
+  [[ "$first" =~ ^[0-9]+$ ]] || return 1
+  echo $(( first + HOLD_SECONDS ))
+}
+
+hold_verdict() { local _f v; read -r _f v < "$HOLD_DIR/$1" 2>/dev/null; echo "$v"; }
+
+when() { date -r "$1" '+%a %H:%M' 2>/dev/null || date -d "@$1" '+%a %H:%M'; }
+
 release() {
-  local id=$1 force="" again="" info rid status verdict auto name _at
+  local id=$1 force="" again="" no_wait="" info rid status verdict auto name _at
   shift
   for opt in "$@"; do
     case "$opt" in
       --force) force=1 ;;
       --again) again=1 ;;
+      --no-wait) no_wait=1 ;;
       *) die "unknown option $opt" ;;
     esac
   done
@@ -307,6 +334,23 @@ release() {
     UNVOUCHED) [[ -n "$force" ]] || die "$rid has programs no antivirus has a verdict on (new malware looks just like this); it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     *) [[ -n "$force" ]] || die "$rid was $verdict; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
   esac
+
+  # S-3: the day-long hold, then fresh definitions and a rescan that must agree.
+  if [[ "$status" == scanned ]]; then
+    record_hold "$rid" "$verdict"
+    local ends; ends=$(hold_ends "$rid") || die "the hold record for $rid is damaged; delete $HOLD_DIR/$rid to start the hold again"
+    if (( $(date +%s) < ends )) && [[ -z "$no_wait" ]]; then
+      die "$rid is held until $(when "$ends") (a day after its scan), then rescanned with fresh definitions before it's copied. (Skip the wait: safetorrent release $rid --no-wait)"
+    fi
+    echo "Updating virus definitions and scanning $rid again before copying…"
+    guest refresh-defs || die "couldn't update the virus definitions; $rid stays in quarantine"
+    guest rescan "$rid" >/dev/null || die "the rescan of $rid didn't finish; it stays in quarantine"
+    info=$(guest release-info "$id") || exit 1
+    local again_verdict; IFS=$'\t' read -r _ _ again_verdict _ _ _ <<< "$info"
+    if [[ "$again_verdict" != "$(hold_verdict "$rid")" ]]; then
+      die "the rescan with fresh definitions changed $rid's result from $(hold_verdict "$rid") to $again_verdict; not copying anything. See: safetorrent report $rid"
+    fi
+  fi
 
   [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents), not: $DOWNLOAD_DIR"
   if [[ "$DOWNLOAD_DIR" =~ ^/Volumes/([^/]+) ]] && [[ ! -d "/Volumes/${BASH_REMATCH[1]}" ]]; then
@@ -438,7 +482,8 @@ cmd_get() {
   [[ "$status" == scanned ]] || exit 0
   echo
   if [[ "$verdict" == CLEAN && "$auto" == auto ]]; then
-    release "$id"
+    record_hold "$id" "$verdict"
+    echo "Clean. It's held until $(when "$(hold_ends "$id")"), then rescanned with fresh definitions and copied by: safetorrent release $id"
   elif [[ "$verdict" == CLEAN ]]; then
     echo "Kept in quarantine (--no-release). To copy it: safetorrent release $id"
   elif [[ "$verdict" == WARNING ]]; then
@@ -511,7 +556,9 @@ main() {
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then
         local info status verdict auto
         info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
-        if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then echo; release "$1"; fi
+        if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then
+          record_hold "$1" "$verdict"; echo "Clean. Copy it after the hold with: safetorrent release $1"
+        fi
       fi ;;
     doctor)
       if [[ -x /usr/bin/sandbox-exec ]]; then echo "  ✓ Mac: copies out of the VM are unpacked in a sandbox"

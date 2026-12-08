@@ -328,6 +328,23 @@ def ensure_vm_running() -> None:
                 pass
 
 
+HOLD_SECONDS = 86400
+
+
+def hold_over(item_id: str, verdict: str) -> bool:
+    """S-3: the same day-long hold the CLI keeps (its record is "<first seen> <verdict>")."""
+    hold_dir = CONF_DIR / "holds"
+    path = hold_dir / item_id
+    try:
+        first = int(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        hold_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text(f"{int(time.time())} {verdict}\n")
+        return False
+    return time.time() >= first + HOLD_SECONDS
+
+
 def items_worker() -> None:
     while True:
         try:
@@ -342,7 +359,7 @@ def items_worker() -> None:
                 for m in list(State.items):
                     verdict = (m.get("scan") or {}).get("verdict")
                     if (m["status"] == "scanned" and verdict == "CLEAN" and m.get("auto_release")
-                            and m["id"] not in State.auto_released):
+                            and m["id"] not in State.auto_released and hold_over(m["id"], verdict)):
                         State.auto_released.add(m["id"])
                         threading.Thread(target=lambda i=m["id"]: _quiet(release, i), daemon=True).start()
         except Exception:
