@@ -19,6 +19,9 @@ plain: true
 networkOpts:
   hostLoopback: false
 mounts: []
+additionalDisks:
+- name: stq
+  format: true
 """
 FW = {
     "ipt4": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN",
@@ -41,7 +44,8 @@ def facts(**over):
 
 def evaluate(**over):
     args = dict(lima_version="limactl version 2.3.0", vm_yaml=SEALED_YAML, cfg={"USE_VPN": "yes"},
-                wg_conf_exists=True, facts_text=facts(), mac_ip="81.2.69.160", mac_now=NOW)
+                wg_conf_exists=True, facts_text=facts(), mac_ip="81.2.69.160", mac_now=NOW,
+                sealed_at=str(NOW - 86400), sealed_exists=True)
     args.update(over)
     return gates.evaluate(**args)
 
@@ -60,6 +64,16 @@ class Gates(unittest.TestCase):
                      SEALED_YAML.replace("hostLoopback: false", "hostLoopback: true"),
                      SEALED_YAML.replace("mounts: []", "mounts:\n- location: ~")):
             self.assertTrue(any("isolation" in p or "config" in p for p in evaluate(vm_yaml=yaml)), yaml)
+
+    def test_quarantine_disk_is_required(self):
+        yaml = SEALED_YAML.replace("additionalDisks:\n- name: stq\n  format: true\n", "")
+        self.assertTrue(any("quarantine disk" in p for p in evaluate(vm_yaml=yaml)))
+
+    def test_sealed_disk_gates(self):
+        self.assertTrue(any("restore" in p for p in evaluate(revert_failed=True)))
+        self.assertTrue(any("no sealed" in p for p in evaluate(sealed_exists=False)))
+        self.assertTrue(any("days old" in p for p in evaluate(sealed_at=str(NOW - 31 * 86400))))
+        self.assertTrue(any("sealed" in p for p in evaluate(sealed_at="")))
 
     def test_vpn_is_mandatory(self):
         self.assertTrue(any("VPN is required" in p for p in evaluate(cfg={"USE_VPN": "no"})))
@@ -99,14 +113,18 @@ class Gates(unittest.TestCase):
         self.assertIn("minimumLimaVersion: 2.3.0", (ROOT / "vm" / "safetorrent.yaml").read_text())
 
 
-# A VM agent that always says healthy; the raw facts say the tunnel is down.
+# A VM agent that always says healthy and no job running; the raw facts are FAKE_FACTS.
 FAKE_LIMACTL = r"""#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
+state="$FAKE_VM_DIR/.state"
 case "$1" in
   --version) echo "limactl version 2.3.0" ;;
-  list) if [[ "$*" == *Dir* ]]; then echo "$FAKE_VM_DIR"; else echo Running; fi ;;
+  list) if [[ "$*" == *Dir* ]]; then echo "$FAKE_VM_DIR"; else cat "$state" 2>/dev/null || echo Running; fi ;;
+  stop) echo Stopped > "$state" ;;
+  start) echo Running > "$state" ;;
   copy) ;;
   shell)
+    if [[ "$*" == *"st-guest --json items"* ]]; then echo "${FAKE_ITEMS:-{\"items\": [], \"free\": 1}}"; exit 0; fi
     if [[ "$*" == *st-guest* ]]; then echo '{"checks": [], "blocked": false}'; exit 0; fi
     printf '%s\n' "$FAKE_FACTS" ;;
   *) exit 9 ;;
@@ -114,7 +132,7 @@ esac
 """
 
 
-class GetIsGatedOnTheMac(unittest.TestCase):
+class CliBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -122,24 +140,77 @@ class GetIsGatedOnTheMac(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / "limactl").write_text(FAKE_LIMACTL)
         (bin_dir / "limactl").chmod(0o755)
-        vm_dir = self.tmp / "vm"
-        vm_dir.mkdir()
-        (vm_dir / "lima.yaml").write_text(SEALED_YAML)
-        home = self.tmp / "home"
-        (home / ".config" / "safetorrent").mkdir(parents=True)
-        (home / ".config" / "safetorrent" / "config").write_text("USE_VPN=yes\n")
-        (home / ".config" / "safetorrent" / "wg0.conf").write_text("[Interface]\n")
+        self.vm_dir = self.tmp / "vm"
+        self.vm_dir.mkdir()
+        (self.vm_dir / "lima.yaml").write_text(SEALED_YAML)
+        (self.vm_dir / "diffdisk").write_bytes(b"system disk after job N: /root/marker")
+        (self.vm_dir / "diffdisk.sealed").write_bytes(b"sealed system disk")
+        (self.vm_dir / "sealed-at").write_text(str(int(time.time())))
+        self.conf = self.tmp / "home" / ".config" / "safetorrent"
+        self.conf.mkdir(parents=True)
+        (self.conf / "config").write_text("USE_VPN=yes\n")
+        (self.conf / "wg0.conf").write_text("[Interface]\n")
         self.log = self.tmp / "log"
-        self.env = {**os.environ, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                    "FAKE_LOG": str(self.log), "FAKE_VM_DIR": str(vm_dir), "LC_ALL": "en_US.UTF-8",
-                    "FAKE_FACTS": facts(wg="down", now=str(int(time.time())), defs=str(int(time.time())))}
+        now = str(int(time.time()))
+        self.env = {**os.environ, "HOME": str(self.tmp / "home"), "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "FAKE_LOG": str(self.log), "FAKE_VM_DIR": str(self.vm_dir), "LC_ALL": "en_US.UTF-8",
+                    "FAKE_FACTS": facts(wg="down", now=now, defs=now)}
 
+    def st(self, *args):
+        return subprocess.run([str(ROOT / "safetorrent"), *args], env=self.env, capture_output=True, text=True,
+                              timeout=120)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+
+class GetIsGatedOnTheMac(CliBase):
     def test_failing_gate_blocks_download_even_though_agent_says_healthy(self):
-        res = subprocess.run([str(ROOT / "safetorrent"), "get", "magnet:?xt=urn:btih:" + "a" * 40],
-                             env=self.env, capture_output=True, text=True, timeout=120)
+        res = self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("wg0", res.stderr)
-        self.assertFalse(any("st-guest get" in ln for ln in self.log.read_text().splitlines()))
+        self.assertFalse(any("st-guest get" in ln for ln in self.calls()))
+
+
+class SealedSystemDisk(CliBase):
+    """V-1: every job starts from the sealed system disk; a failed restore blocks downloads."""
+
+    def test_get_starts_from_the_sealed_disk(self):
+        self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)  # the gate still fails afterwards (wg0 down)
+        self.assertEqual((self.vm_dir / "diffdisk").read_bytes(), b"sealed system disk")
+        calls = self.calls()
+        self.assertLess(calls.index("stop safetorrent"), calls.index("start safetorrent"))
+        self.assertFalse((self.conf / "revert-failed").exists())
+
+    def test_marker_from_job_n_is_gone_at_job_n_plus_1(self):
+        self.assertEqual(self.st("reset").returncode, 0, self.st("reset").stderr)
+        self.assertNotIn(b"marker", (self.vm_dir / "diffdisk").read_bytes())
+
+    def test_failed_restore_blocks_the_next_get(self):
+        (self.vm_dir / "diffdisk.sealed").unlink()
+        (self.vm_dir / "diffdisk.sealed").mkdir()  # can't be copied
+        res = self.st("reset")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue((self.conf / "revert-failed").exists())
+        self.log.unlink()
+        res = self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("restore", res.stderr)
+        self.assertFalse(any(c.startswith("start") or "st-guest get" in c for c in self.calls()))
+
+    def test_running_job_is_never_killed_by_a_restore(self):
+        self.env["FAKE_ITEMS"] = '{"items": [{"id": "abc", "status": "downloading"}], "free": 1}'
+        res = self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("another download is still running", res.stderr)
+        self.assertNotIn("stop safetorrent", self.calls())
+        self.assertIn(b"marker", (self.vm_dir / "diffdisk").read_bytes())
+
+    def test_no_sealed_disk_blocks(self):
+        (self.vm_dir / "diffdisk.sealed").unlink()
+        res = self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no sealed system disk", res.stderr)
 
 
 if __name__ == "__main__":

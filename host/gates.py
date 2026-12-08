@@ -25,6 +25,7 @@ VM = "safetorrent"
 MIN_LIMA = (2, 3, 0)
 MAX_HANDSHAKE_AGE = 180      # WireGuard re-handshakes every 2 minutes on a live tunnel
 MAX_DEFS_AGE_DAYS = 7
+SEAL_MAX_AGE_DAYS = 30
 IP_URL = "https://api.ipify.org"
 TIMEOUT = 60
 
@@ -67,9 +68,26 @@ def vm_config_gate(yaml_text: str) -> str | None:
     plain = re.search(r"(?m)^plain:\s*true\s*(#.*)?$", yaml_text)
     loopback = re.search(r"(?m)^networkOpts:\s*\n(?:[ \t]+#.*\n)*[ \t]+hostLoopback:\s*false\b", yaml_text)
     mounts = re.search(r"(?m)^mounts:\s*\[\]\s*(#.*)?$", yaml_text)
-    if not (plain and loopback and mounts):
-        return ("the VM was built without full isolation from the Mac (plain mode, no host loopback, no mounts). "
+    qdisk = re.search(r"(?m)^additionalDisks:\s*\n(?:[ \t]+#.*\n)*-[ \t]+name:[ \t]*\"?stq\"?\s*$", yaml_text)
+    if not (plain and loopback and mounts and qdisk):
+        return ("the VM was built without full isolation (plain mode, no host loopback, no mounts, a separate "
+                "quarantine disk). "
                 "Rebuild it: safetorrent rebuild")
+    return None
+
+
+def seal_gate(sealed_at_text: str, sealed_exists: bool, revert_failed: bool, mac_now: float) -> str | None:
+    """The system disk has a sealed copy, recent enough, and the last restore worked (V-1, V-4)."""
+    if revert_failed:
+        return "the last restore of the VM's sealed disk failed: safetorrent reset (or safetorrent rebuild)"
+    if not sealed_exists:
+        return "the VM has no sealed system disk: safetorrent rebuild"
+    sealed_at = int(sealed_at_text) if re.fullmatch(r"\d{1,12}", (sealed_at_text or "").strip()) else None
+    if sealed_at is None:
+        return "couldn't tell when the VM's system disk was sealed: safetorrent update"
+    age = (mac_now - sealed_at) / 86400
+    if age > SEAL_MAX_AGE_DAYS:
+        return f"the VM's sealed system disk is {age:.0f} days old: safetorrent update (patches and re-seals it)"
     return None
 
 
@@ -172,9 +190,11 @@ def leak_gate(exit_ip_text: str, mac_ip_text: str) -> str | None:
 
 
 def evaluate(*, lima_version: str, vm_yaml: str, cfg: dict, wg_conf_exists: bool, facts_text: str,
-             mac_ip: str, mac_now: float) -> list:
+             mac_ip: str, mac_now: float, sealed_at: str = "", sealed_exists: bool = False,
+             revert_failed: bool = False) -> list:
     facts = parse_facts(facts_text)
-    gates = [lima_gate(lima_version), vm_config_gate(vm_yaml), vpn_config_gate(cfg, wg_conf_exists),
+    gates = [lima_gate(lima_version), vm_config_gate(vm_yaml),
+             seal_gate(sealed_at, sealed_exists, revert_failed, mac_now), vpn_config_gate(cfg, wg_conf_exists),
              tunnel_gate(facts), firewall_gate(facts), defs_gate(facts, mac_now),
              leak_gate(facts.get("exit_ip", ""), mac_ip)]
     return [g for g in gates if g]
@@ -197,6 +217,10 @@ def main() -> int:
         vm_yaml = (Path(vm_dir) / "lima.yaml").read_text(errors="replace") if vm_dir else ""
     except OSError:
         vm_yaml = ""
+    try:
+        sealed_at = (Path(vm_dir) / "sealed-at").read_text() if vm_dir else ""
+    except OSError:
+        sealed_at = ""
     problems = evaluate(
         lima_version=sh("limactl", "--version"),
         vm_yaml=vm_yaml,
@@ -205,6 +229,9 @@ def main() -> int:
         facts_text=sh("limactl", "shell", "--workdir", "/", VM, "--", "sudo", "sh", "-c", FACTS_SH, timeout=90),
         mac_ip=sh("/usr/bin/curl", "-4", "-s", "--max-time", "15", IP_URL),
         mac_now=time.time(),
+        sealed_at=sealed_at,
+        sealed_exists=bool(vm_dir) and (Path(vm_dir) / "diffdisk.sealed").is_file(),
+        revert_failed=(conf_dir / "revert-failed").exists(),
     )
     for p in problems:
         print(f"  ✖ {p}", file=sys.stderr)

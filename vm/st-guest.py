@@ -843,6 +843,21 @@ def disk_check(free: int) -> tuple:
     return "ok", "Space for downloads", f"{human(free)} free"
 
 
+def quarantine_disk_ok(mounts_text: str | None = None) -> bool:
+    """/srv/quarantine is its own filesystem, mounted noexec,nosuid,nodev (V-1)."""
+    if mounts_text is None:
+        try:
+            mounts_text = Path("/proc/mounts").read_text()
+        except OSError:
+            return False
+    for ln in mounts_text.splitlines():
+        parts = ln.split()
+        if len(parts) >= 4 and parts[1] == str(QUARANTINE):
+            opts = set(parts[3].split(","))
+            return {"noexec", "nosuid", "nodev"} <= opts
+    return False
+
+
 def check_health(cfg: dict) -> dict:
     """Every check a download depends on. 'block' results stop all downloads."""
     sync_inbox()
@@ -859,6 +874,13 @@ def check_health(cfg: dict) -> dict:
             "Downloads could reach your files: " + ", ".join(shared), "rebuild")
     else:
         add("isolation", "ok", "VM is sealed off", "No Mac folders are shared with it")
+
+    if quarantine_disk_ok():
+        add("quarantine_disk", "ok", "Downloads are on their own disk", "Nothing on it can run, and the system disk "
+            "is restored after every job")
+    else:
+        add("quarantine_disk", "block", "The quarantine disk isn't mounted safely",
+            "Downloads must go to their own noexec disk at /srv/quarantine", "rebuild")
 
     use_vpn = vpn_enabled(cfg)
     ensure_firewall(use_vpn)
