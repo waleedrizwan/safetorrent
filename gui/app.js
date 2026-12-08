@@ -190,8 +190,8 @@ function actions(m) {
   if (st === "downloaded") out.push(b("scan", "Scan now", ""));
   // Parts nothing could scan, programs nothing vouches for, or something the Mac's own
   // check held back: never a plain one-click copy.
-  if (st === "scanned" && (HELD.includes(m.release_verdict) || macHeld(m))) out.push(b("force-release", "Copy anyway", "danger"));
-  else if (st === "scanned" && v === "WARNING") out.push(b("release", "Copy to my Mac", ""));
+  // Anything but CLEAN needs the same --force as the command line.
+  if (st === "scanned" && (HELD.includes(m.release_verdict) || macHeld(m) || v === "WARNING")) out.push(b("force-release", "Copy anyway", "danger"));
   // A failed automatic copy is never retried on its own, so offer it again.
   else if (st === "scanned" && v === "CLEAN" && (!m.auto_release || S.errors[m.id])) out.push(b("release", "Copy to my Mac", ""));
   if (st === "scanned" && (v === "SUSPICIOUS" || v === "INFECTED")) out.push(b("force-release", "Copy anyway", "danger"));
