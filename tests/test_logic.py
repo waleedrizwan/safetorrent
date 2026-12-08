@@ -1,6 +1,7 @@
 """Pure-logic tests for the VM agent: progress parsing, firewall checks,
 VirusTotal verdicts, stale-state recovery, folder names. Run anywhere."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -13,6 +14,10 @@ from pathlib import Path
 from unittest import mock
 
 from test_rules import st
+
+_spec = importlib.util.spec_from_file_location("lookups", Path(__file__).resolve().parent.parent / "host" / "lookups.py")
+lookups = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(lookups)  # type: ignore[union-attr]
 
 # Real aria2c output shapes (summary-interval mode).
 ARIA2_DOWNLOADING = """
@@ -237,14 +242,11 @@ class VirusTotalVerdicts(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(data)
             by_hash = {st.sha256_file(d / "files" / r): answers[Path(r).name] for r in files if Path(r).name in answers}
-            lookups = []
-
-            def lookup(sha, _key):
-                lookups.append(sha)
-                return (*by_hash.get(sha, ("unknown", None)), {})[:3]
-            cfg = dict(st.DEFAULTS, VT_API_KEY=key, VT_MAX_LOOKUPS=limit)
-            with mock.patch.object(st, "vt_lookup", lookup), mock.patch.object(st.time, "sleep"):
-                return st.virustotal(d, cfg, category, on_progress=lambda _m: None), lookups
+            cfg = dict(st.DEFAULTS, VT_MAX_LOOKUPS=limit)
+            # What the VM asks the Mac to look up, and the Mac's answers (K-1).
+            lookups = st.vt_wanted(d, cfg) if key else []
+            results = {sha: list((*by_hash.get(sha, ("unknown", None)), {})[:3]) for sha in lookups}
+            return st.virustotal(d, cfg, category, results, nokey=not key), lookups
 
     def test_many_engines_is_infected(self):
         f, _ = self.scan({"app/setup.exe": b"MZ1"}, {"setup.exe": ("found", {"malicious": 40, "undetected": 30})})
@@ -321,6 +323,11 @@ class VirusTotalVerdicts(unittest.TestCase):
         self.assertEqual(lookups, [])
         self.assertIn("skipped", f[0]["msg"])
         self.assertEqual([(x["path"], x["level"]) for x in f if x.get("unvouched")], [("a/x.exe", st.WARN)])
+
+    def test_missing_or_malformed_answers_never_vouch(self):
+        for answer in (None, ["found", {"malicious": "0"}, {}], ["weird", None, {}], "found"):
+            with self.subTest(answer):
+                self.assertEqual(st.vt_answer({"s": answer} if answer else {}, "s")[0], "error")
 
     def test_programs_past_the_lookup_cap_are_unvouched(self):
         files = {f"a/{i}.exe": f"MZ{i}".encode() for i in range(3)}
@@ -469,9 +476,9 @@ class ExtraSignatures(unittest.TestCase):
 class AiReview(unittest.TestCase):
     """The opt-in Claude review, against a stand-in for the API."""
 
-    CFG = {"AI_REVIEW": "yes", "ANTHROPIC_API_KEY": "sk-test"}
+    CFG = {"AI_REVIEW": "yes"}
 
-    def review(self, answer=None, cfg=None, error=None, files=None):
+    def review(self, answer=None, cfg=None, error=None, files=None, key="sk-test"):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             files = files or {"Film/film.mkv": b"\x1a\x45\xdf\xa3", "Film/Codec.exe": b"MZ\x90\x00 steal wallet.dat now"}
@@ -495,19 +502,35 @@ class AiReview(unittest.TestCase):
                 if error:
                     raise error
                 return Reply(json.dumps(answer).encode())
-            with mock.patch.object(st.urllib.request, "urlopen", side_effect=urlopen):
-                out = st.ai_review(meta, findings, d, self.CFG if cfg is None else cfg)
-            return out, sent, findings
+            if not st.ai_enabled(self.CFG if cfg is None else cfg):
+                return [], sent, findings
+            request = json.loads(json.dumps(st.ai_request(meta, findings, st.program_facts(d))))
+            with mock.patch.object(lookups.urllib.request, "urlopen", side_effect=urlopen):
+                reply = lookups.ai(request, key)
+            return st.ai_review(meta, findings, d, json.loads(json.dumps(reply))), sent, findings
 
     @staticmethod
     def answer(concerns, stop="end_turn"):
         return {"stop_reason": stop, "content": [{"type": "thinking", "thinking": ""},
                                                  {"type": "text", "text": json.dumps({"concerns": concerns})}]}
 
-    def test_off_unless_turned_on_with_a_key(self):
-        for cfg in ({}, {"AI_REVIEW": "yes"}, {"AI_REVIEW": "no", "ANTHROPIC_API_KEY": "sk"}, dict(st.DEFAULTS)):
+    def test_off_unless_turned_on(self):
+        for cfg in ({}, {"AI_REVIEW": "no", "ANTHROPIC_API_KEY": "sk"}, dict(st.DEFAULTS)):
             out, sent, _ = self.review(self.answer([]), cfg=cfg)
             self.assertEqual((out, sent), ([], []), cfg)
+
+    def test_no_key_on_the_mac_is_reported_not_sent(self):
+        out, sent, _ = self.review(self.answer([]), key="")
+        self.assertEqual(sent, [])
+        self.assertIn("no ANTHROPIC_API_KEY", out[0]["msg"])
+
+    def test_mac_refuses_a_request_the_vm_agent_wouldnt_build(self):
+        good = st.ai_request({"name": "x"}, [], [])
+        for bad in ({**good, "model": "claude-other"}, {**good, "max_tokens": 10 ** 6}, {**good, "tools": []},
+                    {**good, "messages": good["messages"] * 2}, [good]):
+            with self.subTest(bad), mock.patch.object(lookups.urllib.request, "urlopen") as urlopen:
+                self.assertIn("st_error", lookups.ai(bad, "sk-test"))
+                urlopen.assert_not_called()
 
     def test_request(self):
         _, sent, _ = self.review(self.answer([]))
@@ -691,3 +714,39 @@ class TerminalOutput(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeysStayOnTheMac(unittest.TestCase):
+    """K-1: the VM never holds an API key; it asks, and the Mac answers."""
+
+    def test_keys_in_the_vm_config_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(st, "CONFIG_DIR", Path(tmp)):
+            (Path(tmp) / "config").write_text("VT_API_KEY=abc\nANTHROPIC_API_KEY=sk\nAI_REVIEW=yes\n")
+            cfg = st.load_config()
+        self.assertFalse({"VT_API_KEY", "ANTHROPIC_API_KEY"} & set(cfg))
+        self.assertEqual(cfg["AI_REVIEW"], "yes")
+
+    def test_answers_from_the_mac_replace_the_stand_ins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "abcdef0123"
+            (d / "files" / "app").mkdir(parents=True)
+            (d / "files" / "app" / "setup.exe").write_bytes(b"MZ-k1")
+            pending = st.vt_pending(d)
+            self.assertEqual([(f["level"], bool(f.get("unvouched"))) for f in pending], [(st.WARN, True)])
+            meta = {"id": "abcdef0123", "status": "scanned", "category": "software", "name": "App",
+                    "scan": {"verdict": "WARNING", "findings": pending, "at": "t", "base": [], "lookups": "pending"}}
+            (d / "meta.json").write_text(json.dumps(meta))
+            cfg = dict(st.DEFAULTS, HASHLOOKUP="no")
+            sha = st.sha256_file(d / "files" / "app" / "setup.exe")
+            args = mock.Mock(id="abcdef0123", stage="vt")
+            answer = {"results": {sha: ["found", {"malicious": 0, "undetected": 70}, {}]}}
+            out = io.StringIO()
+            with mock.patch.object(st, "QUARANTINE", Path(tmp)), mock.patch.object(st, "active_units", return_value=set()), \
+                    mock.patch.object(st, "authenticode_vouch", return_value=[]), \
+                    mock.patch.object(st.sys, "stdin", io.StringIO(json.dumps(answer))), contextlib.redirect_stdout(out):
+                self.assertEqual(st.cmd_lookups(args, cfg), 0)
+                self.assertEqual(json.loads(out.getvalue()), {"vt": [sha]})
+                st.cmd_apply_lookups(args, cfg)
+            scan = json.loads((d / "meta.json").read_text())["scan"]
+        self.assertEqual((scan["verdict"], scan["lookups"], scan["at"]), ("CLEAN", "done", "t"))
+        self.assertFalse(any(f.get("vt_pending") for f in scan["findings"]))

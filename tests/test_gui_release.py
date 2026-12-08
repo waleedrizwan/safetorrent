@@ -22,8 +22,8 @@ class SyncThread:
         self.target()
 
 
-def item(status="scanned", verdict="CLEAN", auto=True, id=ID):
-    return {"id": id, "status": status, "auto_release": auto, "scan": {"verdict": verdict} if verdict else None}
+def item(status="scanned", verdict="CLEAN", auto=True, id=ID, lookups="done"):
+    return {"id": id, "status": status, "auto_release": auto, "scan": {"verdict": verdict, "lookups": lookups} if verdict else None}
 
 
 class AutoRelease(ServerBase):
@@ -60,6 +60,16 @@ class AutoRelease(ServerBase):
         self.assertEqual(self.released(), [])
         self.hold.return_value = True
         self.tick([item()])
+        self.assertEqual(self.released(), [ID])
+
+    def test_mac_makes_the_lookups_once_then_releases(self):
+        State = self.srv.State
+        State.looked_up = set()
+        with mock.patch.object(self.srv, "cli", return_value="") as cli:
+            self.tick([item(lookups="pending")], n=3)
+        cli.assert_called_once_with("lookups", ID)
+        self.assertEqual(self.released(), [])  # not until the lookups are in
+        self.tick([item(lookups="done")])
         self.assertEqual(self.released(), [ID])
 
     def test_hold_record_is_started_and_kept(self):
