@@ -316,6 +316,7 @@ class Release(unittest.TestCase):
     def test_only_one_copy_at_a_time(self):
         self.env["FAKE_SLEEP"] = "1"
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, "scanned", "CLEAN", "auto", "Show"])
+        self.expired_hold("CLEAN")
         procs = [subprocess.Popen([str(ROOT / "safetorrent"), "release", RID], env=self.env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
         results = [(p.wait(30), p.stderr.read()) for p in procs]
