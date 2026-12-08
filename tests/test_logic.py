@@ -55,6 +55,15 @@ def fake_iptables(v4: str, v6: str, jump=True, dns=DNS_OK):
     return run
 
 
+class QuarantineDisk(unittest.TestCase):
+    def test_must_be_its_own_noexec_mount(self):
+        good = "/dev/vdb /srv/quarantine ext4 rw,nosuid,nodev,noexec,relatime 0 0\n"
+        self.assertTrue(st.quarantine_disk_ok("/dev/vda1 / ext4 rw 0 0\n" + good))
+        self.assertFalse(st.quarantine_disk_ok("/dev/vda1 / ext4 rw 0 0\n"))
+        self.assertFalse(st.quarantine_disk_ok(good.replace("noexec,", "")))
+        self.assertFalse(st.quarantine_disk_ok(good.replace("nosuid,", "")))
+
+
 class Progress(unittest.TestCase):
     def parse(self, text):
         with tempfile.TemporaryDirectory() as tmp:

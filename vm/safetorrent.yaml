@@ -19,6 +19,15 @@ plain: true
 networkOpts:
   hostLoopback: false
 mounts: []
+# Downloads live on their own disk (created by `safetorrent setup`), so the system disk
+# can be restored to its sealed copy after every job without losing what's held in
+# quarantine. Lima formats it (ext4, label lima-stq); the provision script mounts it
+# noexec,nosuid,nodev at /srv/quarantine.
+additionalDisks:
+- name: stq
+  format: true
+  fsType: ext4
+  mount: false
 containerd:
   system: false
   user: false
@@ -43,6 +52,15 @@ provision:
     printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
       > /etc/sysctl.d/90-safetorrent.conf
     sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+    # The quarantine disk, every boot: nothing on it can run, and no setuid or devices.
+    install -d -m 755 /srv/quarantine
+    if ! mountpoint -q /srv/quarantine; then
+      dev=$(blkid -L lima-stq || true)
+      [ -n "$dev" ] || { echo >&2 "the quarantine disk (label lima-stq) is missing"; exit 1; }
+      mount -o noexec,nosuid,nodev "$dev" /srv/quarantine
+    fi
+    chown root:root /srv/quarantine
+    chmod 755 /srv/quarantine
     [ -f /var/lib/safetorrent/.provisioned ] && exit 0
     export DEBIAN_FRONTEND=noninteractive
     apt-get update

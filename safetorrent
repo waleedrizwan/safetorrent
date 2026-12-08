@@ -36,7 +36,8 @@ safetorrent: quarantine, scan, then release torrents
   safetorrent gate                 the same checks decided on this Mac (VPN, leak test, isolation)
   safetorrent stop <id>            pause a download (also: pause <id>)
   safetorrent gui                  open the web app
-  safetorrent update               refresh virus definitions + VM security updates
+  safetorrent update               refresh virus definitions + VM security updates, then re-seal
+  safetorrent reset                put the VM's sealed system disk back now
   safetorrent doctor               check everything is installed
   safetorrent setup                first-time install (VM, config, command)
   safetorrent rebuild [--yes]      delete the VM (and its quarantine) and build a fresh one
@@ -90,6 +91,67 @@ vm_age_note() {
   fi
 }
 
+# ---- sealed system disk (V-1)
+# The VM's system disk is restored to a sealed copy after every job, so anything a
+# download did to the system (as root or not) is gone before the next one. Downloads
+# live on a separate disk (QDISK, mounted noexec at /srv/quarantine), which is kept.
+# The sealed copy sits next to Lima's own disk and is an APFS clone, so it's instant.
+QDISK=stq
+REVERT_FAILED="$CONF_DIR/revert-failed"
+
+vm_dir() { limactl list --format '{{.Dir}}' "$VM" 2>/dev/null; }
+
+clone_file() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+
+seal_vm() {
+  local dir; dir=$(vm_dir)
+  [[ -n "$dir" && -f "$dir/diffdisk" ]] || die "can't find the VM's disk to seal"
+  echo "Sealing the VM's system disk…"
+  limactl stop "$VM" >/dev/null 2>&1 || true
+  rm -f "$dir/diffdisk.sealing"
+  clone_file "$dir/diffdisk" "$dir/diffdisk.sealing" || die "couldn't seal the VM's disk"
+  mv -f "$dir/diffdisk.sealing" "$dir/diffdisk.sealed"
+  date +%s > "$dir/sealed-at"
+  rm -f "$REVERT_FAILED"
+  limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after sealing"
+}
+
+# Jobs still downloading or scanning would be killed by a restore.
+vm_busy() {
+  guest --json items 2>/dev/null | grep -Eq '"status": *"(queued|downloading|scanning)"'
+}
+
+# Put the sealed system disk back. Fails closed: if it can't, REVERT_FAILED stops
+# every later download until a restore or a rebuild succeeds.
+revert_vm() {
+  local dir; dir=$(vm_dir)
+  if [[ -z "$dir" || ! -f "$dir/diffdisk.sealed" ]]; then
+    mkdir -p "$CONF_DIR"; touch "$REVERT_FAILED"
+    die "the VM has no sealed system disk to go back to. Run: safetorrent rebuild"
+  fi
+  echo "Restoring the VM's sealed system disk…"
+  touch "$REVERT_FAILED"   # cleared only once the restore has fully worked
+  limactl stop "$VM" >/dev/null 2>&1 || true
+  [[ "$(vm_status)" == Stopped ]] || die "couldn't stop the VM to restore it; downloads stay blocked"
+  rm -f "$dir/diffdisk.restoring"
+  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && mv -f "$dir/diffdisk.restoring" "$dir/diffdisk"; } \
+     || [[ "$(wc -c < "$dir/diffdisk")" != "$(wc -c < "$dir/diffdisk.sealed")" ]]; then
+    die "couldn't restore the VM's sealed disk; downloads stay blocked until it works (safetorrent reset) or the VM is rebuilt"
+  fi
+  limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after restoring it; downloads stay blocked"
+  rm -f "$REVERT_FAILED"
+}
+
+# Before a download: refuse after a failed restore, then start from the sealed disk
+# unless another job is still running (one job at a time on the system disk).
+fresh_vm_for_job() {
+  [[ ! -e "$REVERT_FAILED" ]] || die "the last restore of the VM's sealed disk failed, so downloads are blocked. Retry: safetorrent reset (or safetorrent rebuild)"
+  if vm_busy; then
+    die "another download is still running. Jobs now run one at a time, so each starts from a clean VM; try again when it's done"
+  fi
+  revert_vm
+}
+
 cmd_rebuild() {
   local yes="" answer
   [[ "${1:-}" == --yes ]] && yes=1
@@ -100,6 +162,8 @@ cmd_rebuild() {
     [[ "$answer" == rebuild ]] || die "not rebuilt"
   fi
   if [[ -n "$(vm_status)" ]]; then limactl delete --force "$VM"; fi
+  limactl disk delete --force "$QDISK" >/dev/null 2>&1 || true
+  rm -f "$REVERT_FAILED"
   cmd_setup
 }
 
@@ -316,6 +380,10 @@ release() {
   guest mark-released "$rid" "$dest"
   rm -rf "$tmp" "$manifest" "$lock"; trap - EXIT
   printf '\033[32mReleased:\033[0m %s\n' "$dest"
+  # The job's files are out: put the system disk back now (the next get does it anyway).
+  if ! vm_busy; then
+    ( revert_vm ) || warn "Couldn't restore the VM's sealed disk; the next download will refuse until it works (safetorrent reset)."
+  fi
 }
 
 # The download gates, decided here rather than by the VM agent: a VM something took over
@@ -323,7 +391,9 @@ release() {
 # gates.py then checks them with raw commands, runs the leak test against this Mac's own
 # public IP, and checks Lima's version and the VM's isolation settings.
 cmd_gate() {
-  ensure_vm; push
+  ensure_vm
+  fresh_vm_for_job
+  push
   guest vpn >/dev/null 2>&1 || true
   echo "Checking the safety gates on your Mac…"
   /usr/bin/python3 -I "$ROOT/host/gates.py" || die "downloads are blocked until the problems above are fixed"
@@ -394,6 +464,7 @@ cmd_setup() {
 
   case "$(vm_status)" in
     "") bold "Creating the VM (first run downloads Ubuntu + virus definitions, ~5 min)…"
+        limactl disk list "$QDISK" >/dev/null 2>&1 || limactl disk create "$QDISK" --size 80GiB >/dev/null
         limactl create --name="$VM" --tty=false "$ROOT/vm/safetorrent.yaml"
         limactl start "$VM" ;;
     Stopped) limactl start "$VM" ;;
@@ -409,7 +480,10 @@ cmd_setup() {
   fi
   push
   bold "Checking the VM…"
-  guest doctor
+  guest doctor || true
+  bold "Installing the scanning tools and rules, then sealing the VM…"
+  guest update || true
+  seal_vm
   bold "Ready. Try: safetorrent get \"magnet:?xt=…\""
 }
 
@@ -439,7 +513,14 @@ main() {
       else warn "  ✖ Mac: sandbox-exec is missing, so nothing can be copied out of the VM"; fi
       ensure_vm; push; guest doctor; vm_age_note ;;
     vpn) ensure_vm; push; guest "$cmd" ;;
-    update|health)
+    update)
+      # From the sealed disk, so nothing a download left behind gets sealed in.
+      ensure_vm; fresh_vm_for_job; push
+      guest update || die "the update didn't finish; the VM wasn't re-sealed"
+      seal_vm
+      vm_age_note ;;
+    reset) ensure_vm; fresh_vm_for_job; echo "The VM is back to its sealed system disk." ;;
+    health)
       ensure_vm; push
       local rc=0
       guest "$cmd" || rc=$?
