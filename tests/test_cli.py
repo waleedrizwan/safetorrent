@@ -38,7 +38,7 @@ case "$1" in
         else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
       refresh-defs|rescan|vpn) echo "$1" >> "$FAKE_LOG.vm" ;;
       # K-1: the VM asks for lookups and gets the Mac's answers on stdin.
-      lookups) echo "$1" >> "$FAKE_LOG.vm"; echo "${FAKE_LOOKUPS:-{\"vt\": []\}}" ;;
+      lookups) echo "$1" >> "$FAKE_LOG.vm"; req=${FAKE_LOOKUPS:-}; [[ -n "$req" ]] || req='{"vt": []}'; echo "$req" ;;
       apply-lookups) cat > "$FAKE_LOG.answer"; echo '{}' ;;
       manifest)
         # What the scan saw: FAKE_MANIFEST if given, otherwise the VM's files as they are.
