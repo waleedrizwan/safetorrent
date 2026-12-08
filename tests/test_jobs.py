@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_rules import st
+from test_rules import agent_step, st
 
 ID = "abcdef0123"
 
@@ -309,7 +309,8 @@ class SpecialFiles(Base):
         (d / "files" / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         (d / "files" / "Show" / "link").symlink_to("/etc/passwd")
         (d / "files" / "Show" / "dirlink").symlink_to("/etc")
-        with mock.patch.multiple(st, run=mock.DEFAULT, ensure_firewall=mock.DEFAULT,
+        with mock.patch.multiple(st, run=mock.Mock(side_effect=lambda cmd, **kw: agent_step(cmd) or mock.MagicMock()),
+                                 ensure_firewall=mock.DEFAULT,
                                  extract_archives=mock.Mock(return_value=[]),
                                  clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[])):
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)

@@ -17,7 +17,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from test_rules import st
+from test_rules import agent_step, st
 
 GB = 1024**3
 Usage = namedtuple("Usage", "total used free")
@@ -38,6 +38,9 @@ class Fake7z:
 
     def __call__(self, cmd, **kw):
         self.commands.append(cmd)
+        step = agent_step(cmd)
+        if step is not None:
+            return step
         if cmd[0] == "install":
             Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
