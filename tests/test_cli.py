@@ -205,6 +205,31 @@ class Release(unittest.TestCase):
         self.assertEqual((self.downloads / "movie.mkv").read_text(), "mine")
         self.assertTrue((self.downloads / f"movie [{RID}].mkv").is_file())
 
+    def test_programs_stay_in_the_vm_without_program(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        (self.vm_files / "Show" / "extra.mp4").write_bytes(b"\x7fELF renamed")
+        (self.vm_files / "Show" / "ep1.mkv").chmod(0o755)
+        res = self.release("scanned", "CLEAN")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(p.name for p in (self.downloads / "Show").iterdir()), ["ep1.mkv"])
+        self.assertEqual(os.stat(self.downloads / "Show" / "ep1.mkv").st_mode & 0o111, 0)
+
+    def test_all_programs_releases_nothing(self):
+        shutil.rmtree(self.vm_files / "Show")
+        (self.vm_files / "tool").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "tool")
+        self.assertIn("--program", res.stderr)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any("mark-released" in c for c in self.calls()))
+
+    def test_program_flag_copies_programs_without_exec_unless_trusted(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "Show", "--program")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        exe = self.downloads / "Show" / "player.exe"
+        self.assertTrue(exe.is_file())
+        self.assertEqual(os.stat(exe).st_mode & 0o111, 0)
+
     def test_only_one_copy_at_a_time(self):
         self.env["FAKE_SLEEP"] = "1"
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, "scanned", "CLEAN", "auto", "Show"])
