@@ -93,8 +93,19 @@ class Release(unittest.TestCase):
         self.assertTrue(any(f"mark-released {RID} {self.downloads / 'Show'}" in c for c in self.calls()))
         self.assertEqual([p.name for p in self.downloads.iterdir()], ["Show"])  # no staging folder or lock left
 
-    def test_warning_is_allowed_when_asked(self):
-        self.assertEqual(self.release("scanned", "WARNING").returncode, 0)
+    def test_warning_needs_force(self):
+        res = self.release("scanned", "WARNING")
+        self.assertIn("stays in quarantine", res.stderr)
+        self.assert_nothing_copied(res)
+        self.assertEqual(self.release("scanned", "WARNING", "Show", "--force").returncode, 0)
+
+    def test_every_verdict_but_clean_exits_nonzero_without_force(self):
+        for verdict in ("WARNING", "UNVOUCHED", "UNSCANNED", "SUSPICIOUS", "INFECTED"):
+            with self.subTest(verdict):
+                self.log.unlink(missing_ok=True)
+                res = self.release("scanned", verdict)
+                self.assertNotEqual(res.returncode, 0)
+                self.assert_nothing_copied(res)
 
     def test_bad_verdicts_need_force(self):
         for verdict in ("SUSPICIOUS", "INFECTED", "-"):

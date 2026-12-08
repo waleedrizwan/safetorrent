@@ -25,8 +25,9 @@ safetorrent: quarantine, scan, then release torrents
   safetorrent list                 everything in quarantine
   safetorrent report <id>          full scan report
   safetorrent release <id> [--force] [--again]
-                                   copy to your Mac (--force for SUSPICIOUS/INFECTED,
-                                   --again if it's already been copied)
+                                   copy to your Mac. Only CLEAN copies without --force;
+                                   WARNING, UNVOUCHED, UNSCANNED, SUSPICIOUS and INFECTED
+                                   all need it. --again if it's already been copied
   safetorrent resume <id>          continue a stopped download
   safetorrent rescan <id>          scan again (e.g. after `update`)
   safetorrent purge <id>|all       delete from quarantine
@@ -222,8 +223,10 @@ release() {
     released) [[ -n "$again" ]] || die "$rid is already on your Mac. To copy it again: safetorrent release $rid --again" ;;
     *) die "$rid hasn't finished downloading and scanning (status: $status)" ;;
   esac
+  # Only CLEAN copies without --force. A WARNING is something a check couldn't rule out.
   case "$verdict" in
-    CLEAN|WARNING) ;;
+    CLEAN) ;;
+    WARNING) [[ -n "$force" ]] || die "$rid has warnings (see: safetorrent report $rid); it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     UNSCANNED) [[ -n "$force" ]] || die "parts of $rid couldn't be virus-scanned; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     UNVOUCHED) [[ -n "$force" ]] || die "$rid has programs no antivirus has a verdict on (new malware looks just like this); it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     *) [[ -n "$force" ]] || die "$rid was $verdict; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
@@ -343,8 +346,10 @@ cmd_get() {
   echo
   if [[ "$verdict" == CLEAN && "$auto" == auto ]]; then
     release "$id"
-  elif [[ "$verdict" == CLEAN || "$verdict" == WARNING ]]; then
-    echo "Kept in quarantine. When you're happy with the warnings above: safetorrent release $id"
+  elif [[ "$verdict" == CLEAN ]]; then
+    echo "Kept in quarantine (--no-release). To copy it: safetorrent release $id"
+  elif [[ "$verdict" == WARNING ]]; then
+    warn "Kept in quarantine because of the warnings above. To copy it anyway: safetorrent release $id --force"
   elif [[ "$verdict" == UNSCANNED ]]; then
     warn "Kept in quarantine: parts of it couldn't be virus-scanned. To copy it anyway: safetorrent release $id --force"
   elif [[ "$verdict" == UNVOUCHED ]]; then
