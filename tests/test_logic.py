@@ -30,32 +30,26 @@ ARIA2_NO_PEERS_YET = """
 [#e1a2b3 0B/0B CN:0 DL:0B]
 """
 
-IPT_OK_NO_VPN = """-N ST_OUT
--A ST_OUT -o lo -j RETURN
--A ST_OUT -d 10.0.0.0/8 -j REJECT --reject-with icmp-port-unreachable
--A ST_OUT -d 172.16.0.0/12 -j REJECT --reject-with icmp-port-unreachable
--A ST_OUT -d 192.168.0.0/16 -j REJECT --reject-with icmp-port-unreachable
--A ST_OUT -d 169.254.0.0/16 -j REJECT --reject-with icmp-port-unreachable
--A ST_OUT -d 100.64.0.0/10 -j REJECT --reject-with icmp-port-unreachable"""
-IPT_OK_VPN = IPT_OK_NO_VPN + """
--A ST_OUT -o wg0 -j RETURN
--A ST_OUT -m mark --mark 0xca6c -j RETURN
--A ST_OUT -j REJECT --reject-with icmp-port-unreachable"""
-IP6_OK_NO_VPN = """-N ST_OUT
--A ST_OUT -o lo -j RETURN
--A ST_OUT -d fc00::/7 -j REJECT --reject-with icmp6-port-unreachable
--A ST_OUT -d fe80::/10 -j REJECT --reject-with icmp6-port-unreachable"""
-IP6_OK_VPN = IP6_OK_NO_VPN + """
--A ST_OUT -o wg0 -j RETURN
--A ST_OUT -m mark --mark 0xca6c -j RETURN
--A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"""
+ENDPOINT = ("185.159.157.1", "51820")
+RESOLVER = "1.1.1.1"
 
 
-def fake_iptables(v4: str, v6: str, jump=True):
+def shown(rules):
+    """What `iptables -S <chain>` prints for these rules."""
+    return "\n".join(["-N ST_OUT"] + rules)
+
+
+WANT_VPN = st.firewall_rules(True, ENDPOINT, RESOLVER)
+WANT_NO_VPN = st.firewall_rules(False, ENDPOINT, RESOLVER)
+IPT_OK_VPN, IP6_OK_VPN, DNS_OK = shown(WANT_VPN["iptables"]), shown(WANT_VPN["ip6tables"]), shown(WANT_VPN["dns"])
+IPT_OK_NO_VPN, IP6_OK_NO_VPN = shown(WANT_NO_VPN["iptables"]), shown(WANT_NO_VPN["ip6tables"])
+
+
+def fake_iptables(v4: str, v6: str, jump=True, dns=DNS_OK):
     def run(cmd, **kw):
         out = ""
         if "-S" in cmd:
-            out = v4 if cmd[0] == "iptables" else v6
+            out = dns if "ST_DNS" in cmd else v4 if cmd[0] == "iptables" else v6
         rc = 0 if ("-C" not in cmd or jump) else 1
         return subprocess.CompletedProcess(cmd, rc, out, "")
     return run
@@ -92,13 +86,24 @@ class Progress(unittest.TestCase):
 
 
 class FirewallCheck(unittest.TestCase):
-    def check(self, v4, v6, use_vpn, jump=True):
-        with mock.patch.object(st, "run", fake_iptables(v4, v6, jump)):
+    def check(self, v4, v6, use_vpn, jump=True, dns=DNS_OK, ipv6_off=True):
+        with mock.patch.object(st, "run", fake_iptables(v4, v6, jump, dns)), \
+             mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT), \
+             mock.patch.object(st, "dns_resolver", return_value=RESOLVER), \
+             mock.patch.object(st, "ipv6_disabled", return_value=ipv6_off):
             return st.firewall_ok(use_vpn)
 
     def test_correct_rules(self):
         self.assertTrue(self.check(IPT_OK_NO_VPN, IP6_OK_NO_VPN, use_vpn=False))
         self.assertTrue(self.check(IPT_OK_VPN, IP6_OK_VPN, use_vpn=True))
+
+    def test_iptables_decorations_are_what_iptables_prints(self):
+        # -S prints the REJECT type, /32 on single addresses and the -m for the protocol.
+        self.assertIn("-A ST_OUT -d 10.0.0.0/8 -j REJECT --reject-with icmp-port-unreachable", WANT_VPN["iptables"])
+        self.assertIn("-A ST_OUT ! -d 1.1.1.1/32 -p udp -m udp --dport 53 -j REJECT --reject-with "
+                      "icmp-port-unreachable", WANT_VPN["iptables"])
+        self.assertIn("-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c -j RETURN",
+                      WANT_VPN["iptables"])
 
     def test_kill_switch_missing_when_vpn_on(self):
         self.assertFalse(self.check(IPT_OK_NO_VPN, IP6_OK_NO_VPN, use_vpn=True))
@@ -114,11 +119,32 @@ class FirewallCheck(unittest.TestCase):
     def test_missing_ipv6_rules(self):
         self.assertFalse(self.check(IPT_OK_VPN, "", use_vpn=True))
 
+    def test_ipv6_must_be_fully_blocked_and_disabled(self):
+        self.assertTrue(all("RETURN" not in r or "-o lo" in r for r in WANT_VPN["ip6tables"]))
+        self.assertTrue(WANT_VPN["ip6tables"][-1].startswith("-A ST_OUT -j REJECT"))
+        self.assertFalse(self.check(IPT_OK_VPN, IP6_OK_VPN, use_vpn=True, ipv6_off=False))
+
+    def test_only_the_tunnel_and_its_own_udp_get_out(self):
+        returns = [r for r in WANT_VPN["iptables"] if r.endswith("-j RETURN")]
+        self.assertEqual(returns, ["-A ST_OUT -o lo -j RETURN", "-A ST_OUT -o wg0 -j RETURN",
+                                   "-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c "
+                                   "-j RETURN"])
+        # Without a pinnable endpoint there is no exception for the uplink at all.
+        no_ep = st.firewall_rules(True, None, RESOLVER)["iptables"]
+        self.assertFalse(any("mark" in r for r in no_ep))
+
+    def test_dns_only_to_the_resolver_through_the_tunnel(self):
+        self.assertEqual(WANT_VPN["dns"], ["-A ST_DNS -o lo -j RETURN", "-A ST_DNS -d 1.1.1.1/32 -o wg0 -j RETURN",
+                                           "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable"])
+        self.assertFalse(self.check(IPT_OK_VPN, IP6_OK_VPN, use_vpn=True, dns=""))
+
     def test_chain_not_hooked_up(self):
         self.assertFalse(self.check(IPT_OK_VPN, IP6_OK_VPN, use_vpn=True, jump=False))
 
     def test_health_does_not_rebuild_good_firewall(self):
-        """Rebuilding briefly empties the chain, so a correct firewall must be left alone."""
+        """A correct firewall is left alone."""
+        mock.patch.object(st, "disable_ipv6").start()
+        self.addCleanup(mock.patch.stopall)
         with mock.patch.object(st, "firewall_ok", return_value=True), \
              mock.patch.object(st, "apply_firewall") as rebuild:
             st.ensure_firewall(True)
@@ -127,6 +153,69 @@ class FirewallCheck(unittest.TestCase):
              mock.patch.object(st, "apply_firewall") as rebuild:
             st.ensure_firewall(True)
         rebuild.assert_called_once_with(True)
+
+    def apply(self, restore_rc=0):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append((cmd, kw.get("input")))
+            rc = restore_rc if cmd[0].endswith("-restore") else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "boom" if rc else "")
+        with mock.patch.object(st, "run", run), \
+             mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT), \
+             mock.patch.object(st, "dns_resolver", return_value=RESOLVER):
+            try:
+                st.apply_firewall(True)
+            except st.StError as e:
+                return calls, e
+        return calls, None
+
+    def test_reload_is_one_transaction_with_the_flush_inside(self):
+        calls, err = self.apply()
+        self.assertIsNone(err)
+        restores = [(c, text) for c, text in calls if c[0].endswith("-restore")]
+        self.assertEqual([c[0] for c, _ in restores], ["iptables-restore", "ip6tables-restore"])
+        for cmd, text in restores:
+            self.assertIn("--noflush", cmd)
+            lines = text.splitlines()
+            self.assertEqual(lines[0], "*filter")
+            self.assertIn(":ST_OUT - [0:0]", lines)  # redefining the chain empties it, inside the commit
+            self.assertEqual(lines[-1], "COMMIT")
+        self.assertIn(":ST_DNS - [0:0]", restores[0][1])
+        # Never emptied rule by rule.
+        self.assertFalse(any("-F" in c for c, _ in calls))
+
+    def test_failed_load_keeps_old_rules(self):
+        calls, err = self.apply(restore_rc=1)
+        self.assertIsNotNone(err)
+        self.assertIn("previous rules", str(err))
+        self.assertEqual(len(calls), 1)  # nothing else touched after the failed load
+
+
+class Aria2Network(unittest.TestCase):
+    def test_pinned_to_the_tunnel_without_ipv6_or_lpd(self):
+        self.assertEqual(st.ARIA2_NET, ("--interface=wg0", "--disable-ipv6=true", "--enable-dht6=false",
+                                        "--bt-enable-lpd=false"))
+
+    def test_wg_dns_lines_are_dropped(self):
+        conf = "[Interface]\nPrivateKey = x\nDNS = 10.2.0.1\n dns=1.2.3.4\n[Peer]\nEndpoint = 1.2.3.4:51820\n"
+        out = st.strip_wg_dns(conf)
+        self.assertNotIn("10.2.0.1", out)
+        self.assertNotIn("1.2.3.4\n[", out)
+        self.assertIn("Endpoint = 1.2.3.4:51820", out)
+
+    def test_endpoint_must_be_an_ip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "wg0.conf"
+            with mock.patch.object(st, "WG_CONF", conf):
+                conf.write_text("[Peer]\nEndpoint = 185.159.157.1:51820\n")
+                self.assertEqual(st.wg_endpoint(), ("185.159.157.1", "51820"))
+                conf.write_text("[Peer]\nEndpoint = nl.vpn.example:51820\n")
+                self.assertIsNone(st.wg_endpoint())
+
+    def test_resolver_must_be_an_ip(self):
+        self.assertEqual(st.dns_resolver({"DNS_RESOLVER": "9.9.9.9"}), "9.9.9.9")
+        self.assertEqual(st.dns_resolver({"DNS_RESOLVER": "evil; rm -rf /"}), "1.1.1.1")
 
 
 class VirusTotalVerdicts(unittest.TestCase):

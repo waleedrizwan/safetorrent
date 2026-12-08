@@ -39,6 +39,10 @@ provision:
   script: |
     #!/bin/bash
     set -eux -o pipefail
+    # No IPv6 in the guest at all (every boot, before anything else runs).
+    printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+      > /etc/sysctl.d/90-safetorrent.conf
+    sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
     [ -f /var/lib/safetorrent/.provisioned ] && exit 0
     export DEBIAN_FRONTEND=noninteractive
     apt-get update

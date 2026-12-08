@@ -74,6 +74,7 @@ DEFAULTS = {
     "DISARM_MEDIA": "yes",
     "AI_REVIEW": "no",
     "ANTHROPIC_API_KEY": "",
+    "DNS_RESOLVER": "1.1.1.1",
 }
 
 # ---------------------------------------------------------------- file kinds
@@ -499,6 +500,11 @@ NO_PRIVATE_NETS = ("IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.25
                    "fc00::/7 fe80::/10")
 
 
+# aria2 binds to the tunnel only (no connections at all without it), never uses IPv6,
+# and doesn't announce itself on the local network (N-3, N-6).
+ARIA2_NET = ("--interface=wg0", "--disable-ipv6=true", "--enable-dht6=false", "--bt-enable-lpd=false")
+
+
 def aria2_sandbox(*writable: Path) -> tuple[str, ...]:
     return ("ReadWritePaths=" + " ".join(map(str, (*writable, TORRENT_HOME))), NO_PRIVATE_NETS)
 
@@ -657,29 +663,124 @@ def iptables(binary: str, *args: str, check: bool = True) -> int:
     return run([binary, "-w", *args], check=check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
 
 
-def apply_firewall(use_vpn: bool) -> None:
-    """Restrict what the `torrent` user (aria2, 7z, clamscan) may reach.
+PRIVATE_NETS = {
+    "iptables": ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"),
+    "ip6tables": ("fc00::/7", "fe80::/10"),
+}
+WG_CONF = Path("/etc/wireguard/wg0.conf")
+SYSCTL_CONF = Path("/etc/sysctl.d/90-safetorrent.conf")
+RESOLVED_CONF = Path("/etc/systemd/resolved.conf.d/safetorrent.conf")
+IPV4_RE = re.compile(r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)")
 
-    Always: no access to the Mac (host.lima.internal) or any private LAN range.
-    With the VPN enabled: all traffic must leave through wg0 (kill switch).
+
+def wg_endpoint() -> tuple[str, str] | None:
+    """(IPv4, port) of the WireGuard server, or None if there's no config or the
+    endpoint isn't a literal IPv4 address (a hostname can't be pinned in the firewall)."""
+    try:
+        text = WG_CONF.read_text(errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"(?im)^\s*Endpoint\s*=\s*([\d.]+):(\d{1,5})\s*$", text)
+    if not m or not IPV4_RE.fullmatch(m.group(1)) or not 0 < int(m.group(2)) < 65536:
+        return None
+    return m.group(1), m.group(2)
+
+
+def dns_resolver(cfg: dict | None = None) -> str:
+    value = (cfg if cfg is not None else load_config()).get("DNS_RESOLVER", DEFAULTS["DNS_RESOLVER"]).strip()
+    return value if IPV4_RE.fullmatch(value) else DEFAULTS["DNS_RESOLVER"]
+
+
+def firewall_rules(use_vpn: bool, endpoint: tuple[str, str] | None, resolver: str) -> dict[str, list[str]]:
+    """Every rule, written the way `iptables -S` prints it back, so firewall_ok() can
+    compare what's loaded with what should be. For the torrent user (ST_OUT):
+
+    - never the Mac or the LAN; never anything over IPv6 (N-3);
+    - with the VPN: only out through wg0, plus the tunnel's own encrypted UDP to the
+      WireGuard endpoint (N-2), and DNS only to the chosen resolver inside the tunnel (N-4).
+      Everything else is rejected, so traffic stops when the tunnel goes down.
+
+    With the VPN on, ST_DNS (every user) lets DNS out only to the resolver through wg0.
     """
-    private = {
-        "iptables": "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10",
-        "ip6tables": "fc00::/7,fe80::/10",
-    }
-    for binary, nets in private.items():
-        if iptables(binary, "-N", "ST_OUT", check=False) != 0:
-            iptables(binary, "-F", "ST_OUT")
-        if iptables(binary, "-C", "OUTPUT", "-m", "owner", "--uid-owner", TORRENT_USER, "-j", "ST_OUT", check=False) != 0:
-            iptables(binary, "-I", "OUTPUT", "1", "-m", "owner", "--uid-owner", TORRENT_USER, "-j", "ST_OUT")
-        iptables(binary, "-A", "ST_OUT", "-o", "lo", "-j", "RETURN")
-        iptables(binary, "-A", "ST_OUT", "-d", nets, "-j", "REJECT")
-        if use_vpn:
-            iptables(binary, "-A", "ST_OUT", "-o", "wg0", "-j", "RETURN")
-            # The kernel sends the encrypted tunnel packets on behalf of the
-            # user whose traffic they carry; wg-quick tags them with this mark.
-            iptables(binary, "-A", "ST_OUT", "-m", "mark", "--mark", WG_FWMARK, "-j", "RETURN")
-            iptables(binary, "-A", "ST_OUT", "-j", "REJECT")
+    v4 = ["-A ST_OUT -o lo -j RETURN"]
+    v4 += [f"-A ST_OUT -d {net} -j REJECT --reject-with icmp-port-unreachable" for net in PRIVATE_NETS["iptables"]]
+    dns: list[str] = []
+    if use_vpn:
+        for proto in ("udp", "tcp"):
+            v4.append(f"-A ST_OUT ! -d {resolver}/32 -p {proto} -m {proto} --dport 53 "
+                      "-j REJECT --reject-with icmp-port-unreachable")
+        v4.append("-A ST_OUT -o wg0 -j RETURN")
+        if endpoint:
+            ip, port = endpoint
+            v4.append(f"-A ST_OUT -d {ip}/32 -p udp -m udp --dport {port} -m mark --mark 0x{int(WG_FWMARK):x} "
+                      "-j RETURN")
+        v4.append("-A ST_OUT -j REJECT --reject-with icmp-port-unreachable")
+        dns = ["-A ST_DNS -o lo -j RETURN", f"-A ST_DNS -d {resolver}/32 -o wg0 -j RETURN",
+               "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable"]
+    v6 = ["-A ST_OUT -o lo -j RETURN", "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"]
+    return {"iptables": v4, "ip6tables": v6, "dns": dns}
+
+
+def _restore_text(chains: dict[str, list[str]]) -> str:
+    """An iptables-restore file that redefines (and so empties) each chain and refills
+    it in the same commit. Ubuntu's iptables is iptables-nft: the whole file is one
+    nftables transaction, so there is never a moment with an empty chain, and a file
+    that fails to load changes nothing (N-5)."""
+    lines = ["*filter"] + [f":{name} - [0:0]" for name in chains]
+    lines += [rule for rules in chains.values() for rule in rules]
+    return "\n".join(lines + ["COMMIT", ""])
+
+
+def ensure_jump(binary: str, *match: str, chain: str) -> None:
+    if iptables(binary, "-C", "OUTPUT", *match, "-j", chain, check=False) != 0:
+        iptables(binary, "-I", "OUTPUT", "1", *match, "-j", chain)
+
+
+OWNER = ("-m", "owner", "--uid-owner", TORRENT_USER)
+DNS_MATCHES = (("-p", "udp", "--dport", "53"), ("-p", "tcp", "--dport", "53"))
+
+
+def apply_firewall(use_vpn: bool) -> None:
+    """Load the rules from firewall_rules() atomically, then hook the chains up."""
+    rules = firewall_rules(use_vpn, wg_endpoint(), dns_resolver())
+    for binary in ("iptables", "ip6tables"):
+        chains = {"ST_OUT": rules[binary]}
+        if binary == "iptables":
+            chains["ST_DNS"] = rules["dns"]
+        res = run([f"{binary}-restore", "-w", "--noflush"], input=_restore_text(chains), text=True,
+                  capture_output=True)
+        if res.returncode != 0:
+            raise StError(f"the firewall rules didn't load ({(res.stderr.strip().splitlines() or ['?'])[-1]}); "
+                          "the previous rules are still in place")
+        ensure_jump(binary, *OWNER, chain="ST_OUT")
+    for match in DNS_MATCHES:
+        ensure_jump("iptables", *match, chain="ST_DNS")
+
+
+def disable_ipv6() -> None:
+    """The guest doesn't use IPv6 at all (N-3); also set at provisioning."""
+    want = "net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n"
+    if not SYSCTL_CONF.exists() or SYSCTL_CONF.read_text() != want:
+        SYSCTL_CONF.write_text(want)
+    run(["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"],
+        capture_output=True)
+
+
+def ipv6_disabled() -> bool:
+    try:
+        return Path("/proc/sys/net/ipv6/conf/all/disable_ipv6").read_text().strip() == "1"
+    except OSError:
+        return True  # no IPv6 in this kernel at all
+
+
+def use_resolver(resolver: str) -> None:
+    """System DNS goes to the chosen resolver (through the tunnel, see ST_DNS)."""
+    want = f"[Resolve]\nDNS={resolver}\nDomains=~.\n"
+    if RESOLVED_CONF.exists() and RESOLVED_CONF.read_text() == want:
+        return
+    RESOLVED_CONF.parent.mkdir(parents=True, exist_ok=True)
+    RESOLVED_CONF.write_text(want)
+    run(["systemctl", "restart", "systemd-resolved"], capture_output=True)
 
 
 def public_ip_as_torrent_user() -> str | None:
@@ -748,11 +849,19 @@ def vpn_down() -> None:
         run(["resolvconf", "-d", "wg0", "-f"], capture_output=True)
 
 
+def strip_wg_dns(text: str) -> str:
+    return "".join(ln for ln in text.splitlines(keepends=True) if not re.match(r"(?i)^\s*DNS\s*=", ln))
+
+
 def sync_inbox() -> None:
     """Move config/VPN files the host just copied in to root-only locations."""
     box = inbox()
     wg_conf = Path("/etc/wireguard/wg0.conf")
     new_wg = box / "wg0.conf"
+    if new_wg.exists():
+        # DNS is the agent's job (see use_resolver): wg-quick must not point the
+        # system at the provider's resolver, which ST_DNS wouldn't let through.
+        new_wg.write_text(strip_wg_dns(new_wg.read_text(errors="replace")))
     if (box / "no-vpn-config").exists():
         vpn_down()  # needs the old config, so tear down before deleting it
         wg_conf.unlink(missing_ok=True)
@@ -778,6 +887,7 @@ def prepare(cfg: dict) -> str | None:
     cfg.update(load_config())
     ensure_firewall(vpn_enabled(cfg))
     if vpn_enabled(cfg):
+        use_resolver(dns_resolver(cfg))
         return vpn_up()
     vpn_down()
     return None
@@ -789,20 +899,31 @@ VT_STATE = STATE_DIR / "vt-state.json"
 EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
 
 
+def _normal(rules: list[str]) -> list[str]:
+    return [r.strip() for r in rules if r.startswith("-A ")]
+
+
 def firewall_ok(use_vpn: bool) -> bool:
-    for binary, private_rules in (("iptables", 5), ("ip6tables", 2)):
+    want = firewall_rules(use_vpn, wg_endpoint(), dns_resolver())
+    for binary in ("iptables", "ip6tables"):
         rules = run([binary, "-w", "-S", "ST_OUT"], capture_output=True, text=True).stdout.splitlines()
-        jump = run([binary, "-w", "-C", "OUTPUT", "-m", "owner", "--uid-owner", TORRENT_USER, "-j", "ST_OUT"],
-                   capture_output=True).returncode == 0
-        blocks_lan = sum(1 for r in rules if r.startswith("-A ST_OUT -d ") and "-j REJECT" in r) == private_rules
-        kill_switch = bool(rules) and rules[-1].startswith("-A ST_OUT -j REJECT")
-        if not (jump and blocks_lan and kill_switch == use_vpn):
+        if _normal(rules) != want[binary]:
             return False
-    return True
+        if run([binary, "-w", "-C", "OUTPUT", *OWNER, "-j", "ST_OUT"], capture_output=True).returncode != 0:
+            return False
+    if use_vpn:
+        rules = run(["iptables", "-w", "-S", "ST_DNS"], capture_output=True, text=True).stdout.splitlines()
+        if _normal(rules) != want["dns"]:
+            return False
+        for match in DNS_MATCHES:
+            if run(["iptables", "-w", "-C", "OUTPUT", *match, "-j", "ST_DNS"], capture_output=True).returncode != 0:
+                return False
+    return ipv6_disabled()
 
 
 def ensure_firewall(use_vpn: bool) -> None:
-    # Only rebuild when wrong: rebuilding briefly empties the chain.
+    # Reloading is atomic, but a correct firewall is still left alone.
+    disable_ipv6()
     if not firewall_ok(use_vpn):
         apply_firewall(use_vpn)
 
@@ -935,7 +1056,7 @@ def obtain_torrent(src: Path, cfg: dict) -> bytes:
         run_step([
             "aria2c", "--bt-metadata-only=true", "--bt-save-metadata=true",
             f"--dir={tmp}", "--enable-dht=true", f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
-            f"--dht-entry-point={DHT_BOOTSTRAP}", "--bt-enable-lpd=false",
+            f"--dht-entry-point={DHT_BOOTSTRAP}", *ARIA2_NET,
             "--console-log-level=error", "--summary-interval=0", "--quiet=true", magnet,
         ], step_unit("metadata"), f"RuntimeMaxSec={timeout}", *aria2_sandbox(tmp))
         found = sorted(tmp.glob("*.torrent"))
@@ -1002,7 +1123,7 @@ def download(d: Path, meta: dict, cfg: dict, background: bool = False) -> bool:
     cmd = torrent_unit([
         "aria2c", f"--dir={files_dir}", f"--seed-time={cfg['SEED_MINUTES']}",
         f"--bt-stop-timeout={int(cfg['STALL_TIMEOUT_MINUTES']) * 60}",
-        "--file-allocation=none", f"--check-integrity={str(resuming).lower()}", "--bt-enable-lpd=false",
+        "--file-allocation=none", f"--check-integrity={str(resuming).lower()}", *ARIA2_NET,
         "--enable-dht=true", f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
         f"--dht-entry-point={DHT_BOOTSTRAP}", "--auto-file-renaming=false",
         "--allow-overwrite=true", "--console-log-level=warn",
@@ -2714,6 +2835,11 @@ def cmd_vpn(args, cfg) -> int:
 
 
 def cmd_update(args, cfg) -> int:
+    # With the VPN on, DNS only works through the tunnel (ST_DNS), so bring it up first.
+    try:
+        prepare(cfg)
+    except StError as e:
+        print(paint(f"The VPN isn't up, so updates may fail: {e}", "33"))
     print("Updating virus definitions…", flush=True)
     run(["systemctl", "stop", "clamav-freshclam"])
     res = run(["freshclam", "--quiet"])

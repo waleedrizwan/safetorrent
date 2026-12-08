@@ -41,7 +41,6 @@ echo "exit_ip=$(runuser -u torrent -- curl -4 -s --max-time 15 https://api.ipify
 """
 
 PRIVATE4 = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10"
-PRIVATE6 = "fc00::/7,fe80::/10"
 
 
 def parse_version(text: str) -> tuple | None:
@@ -129,16 +128,20 @@ def tunnel_gate(facts: dict) -> str | None:
 
 
 def firewall_gate(facts: dict) -> str | None:
-    """The torrent user's chain must block private ranges and end in the kill switch."""
-    for key, private in (("ipt4", PRIVATE4), ("ipt6", PRIVATE6)):
-        rules = facts.get(key) or []
-        blocked = {r.split()[3] for r in rules if r.startswith("-A ST_OUT -d ") and "-j REJECT" in r}
-        if not set(private.split(",")) <= {n for b in blocked for n in b.split(",")}:
-            return "the VM's firewall doesn't block the Mac and the home network for the downloader"
-        if not rules or not rules[-1].startswith("-A ST_OUT -j REJECT"):
-            return "the VM's kill switch is missing: torrent traffic could leave outside the VPN"
-        if "-A ST_OUT -o wg0 -j RETURN" not in rules:
-            return "the VM's firewall has no rule for the VPN tunnel"
+    """IPv4: the torrent user's chain blocks private ranges, has the tunnel, and ends in
+    the kill switch. IPv6: everything but loopback is rejected."""
+    rules = facts.get("ipt4") or []
+    blocked = {n for r in rules if r.startswith("-A ST_OUT -d ") and "-j REJECT" in r for n in r.split()[3].split(",")}
+    if not set(PRIVATE4.split(",")) <= blocked:
+        return "the VM's firewall doesn't block the Mac and the home network for the downloader"
+    if not rules or not rules[-1].startswith("-A ST_OUT -j REJECT"):
+        return "the VM's kill switch is missing: torrent traffic could leave outside the VPN"
+    if "-A ST_OUT -o wg0 -j RETURN" not in rules:
+        return "the VM's firewall has no rule for the VPN tunnel"
+    rules6 = [r for r in facts.get("ipt6") or [] if r.startswith("-A ")]
+    if rules6 != ["-A ST_OUT -o lo -j RETURN"] + rules6[1:] or not rules6 or \
+            not rules6[-1].startswith("-A ST_OUT -j REJECT") or len(rules6) != 2:
+        return "the VM's firewall lets the downloader use IPv6"
     return None
 
 

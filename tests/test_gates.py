@@ -25,9 +25,7 @@ FW = {
              "-A ST_OUT -d 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 -j REJECT",
              "-A ST_OUT -o wg0 -j RETURN", "-A ST_OUT -m mark --mark 0xca6c -j RETURN",
              "-A ST_OUT -j REJECT --reject-with icmp-port-unreachable"],
-    "ipt6": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN", "-A ST_OUT -d fc00::/7,fe80::/10 -j REJECT",
-             "-A ST_OUT -o wg0 -j RETURN", "-A ST_OUT -m mark --mark 0xca6c -j RETURN",
-             "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"],
+    "ipt6": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN", "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"],
 }
 
 
@@ -74,8 +72,11 @@ class Gates(unittest.TestCase):
     def test_firewall_without_kill_switch_blocks(self):
         no_kill = [r for r in FW["ipt4"] if not r.startswith("-A ST_OUT -j REJECT")]
         self.assertTrue(any("kill switch" in p for p in evaluate(facts_text=facts(_ipt4=no_kill))))
-        no_lan = [r for r in FW["ipt6"] if "fc00" not in r]
-        self.assertTrue(any("home network" in p for p in evaluate(facts_text=facts(_ipt6=no_lan))))
+        no_lan = [r for r in FW["ipt4"] if "192.168" not in r]
+        self.assertTrue(any("home network" in p for p in evaluate(facts_text=facts(_ipt4=no_lan))))
+        ipv6_open = FW["ipt6"][:2] + ["-A ST_OUT -o wg0 -j RETURN"] + FW["ipt6"][2:]
+        self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=ipv6_open))))
+        self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=[]))))
         self.assertTrue(evaluate(facts_text=facts(_ipt4=[])))
 
     def test_stale_or_missing_definitions_block(self):

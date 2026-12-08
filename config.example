@@ -13,6 +13,8 @@ HASHLOOKUP=yes
 # refused while this is off. `safetorrent vpn-import <file>` installs the config and
 # switches it on.
 USE_VPN=yes
+# The only DNS server the VM may use, reached through the VPN tunnel (an IPv4 address).
+DNS_RESOLVER=1.1.1.1
 
 # Where clean downloads are copied on your Mac.
 DOWNLOAD_DIR=~/Downloads/SafeTorrents
