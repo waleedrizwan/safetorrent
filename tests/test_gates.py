@@ -233,6 +233,23 @@ class SealedSystemDisk(CliBase):
         self.assertIn("restore", res.stderr)
         self.assertFalse(any(c.startswith("start") or "st-guest get" in c for c in self.calls()))
 
+    def test_reset_retries_a_failed_restore(self):
+        # The error tells you to run `safetorrent reset`; it must not be refused by the same lock.
+        (self.conf / "revert-failed").touch()
+        res = self.st("reset")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.conf / "revert-failed").exists())
+        self.assertEqual((self.vm_dir / "diffdisk").read_bytes(), b"sealed system disk")
+
+    def test_reset_never_kills_a_running_job(self):
+        (self.conf / "revert-failed").touch()
+        self.env["FAKE_ITEMS"] = '{"items": [{"id": "abc", "status": "downloading"}], "free": 1}'
+        res = self.st("reset")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("another download is still running", res.stderr)
+        self.assertNotIn("stop safetorrent", self.calls())
+        self.assertTrue((self.conf / "revert-failed").exists())
+
     def test_running_job_is_never_killed_by_a_restore(self):
         self.env["FAKE_ITEMS"] = '{"items": [{"id": "abc", "status": "downloading"}], "free": 1}'
         res = self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)

@@ -164,6 +164,12 @@ revert_vm() {
 # unless another job is still running (one job at a time on the system disk).
 fresh_vm_for_job() {
   [[ ! -e "$REVERT_FAILED" ]] || die "the last restore of the VM's sealed disk failed, so downloads are blocked. Retry: safetorrent reset (or safetorrent rebuild)"
+  revert_when_idle
+}
+
+# Restore the sealed disk unless a job is running. `reset` comes here directly: it is
+# the retry after a failed restore, so it must not be refused by REVERT_FAILED.
+revert_when_idle() {
   if vm_busy; then
     die "another download is still running. Jobs now run one at a time, so each starts from a clean VM; try again when it's done"
   fi
@@ -649,7 +655,7 @@ main() {
       guest update || die "the update didn't finish; the VM wasn't re-sealed"
       seal_vm
       vm_age_note ;;
-    reset) ensure_vm; fresh_vm_for_job; echo "The VM is back to its sealed system disk." ;;
+    reset) ensure_vm; revert_when_idle; echo "The VM is back to its sealed system disk." ;;
     health)
       ensure_vm; push
       local rc=0
