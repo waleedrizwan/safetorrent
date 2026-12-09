@@ -23,7 +23,7 @@ class VirusTotalVerdicts(unittest.TestCase):
                 p.write_bytes(data)
             by_hash = {st.sha256_file(d / "files" / r): answers[Path(r).name] for r in files if Path(r).name in answers}
             cfg = dict(st.DEFAULTS, VT_MAX_LOOKUPS=limit)
-            # What the VM asks the Mac to look up, and the Mac's answers (K-1).
+            # What the VM asks the Mac to look up, and the Mac's answers.
             lookups = st.vt_wanted(d, cfg) if key else []
             results = {sha: list((*by_hash.get(sha, ("unknown", None)), {})[:3]) for sha in lookups}
             return st.virustotal(d, cfg, category, results, nokey=not key), lookups

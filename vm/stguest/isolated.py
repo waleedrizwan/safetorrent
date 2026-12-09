@@ -15,7 +15,7 @@ from . import filekinds, filetypes, settings, store, system, torrentfile
 
 # ---------------------------------------------------------------- unprivileged parsing
 #
-# Root never parses torrent data or file contents itself (V-2). These steps run as the
+# Root never parses torrent data or file contents itself. These steps run as the
 # torrent user, offline and sandboxed, and print one JSON document; root only checks
 # that document against a strict shape before using it.
 

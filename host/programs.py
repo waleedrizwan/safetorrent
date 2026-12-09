@@ -1,4 +1,4 @@
-r"""Hold programs back from a release, and strip execute bits (D-1, H-7, H-8).
+r"""Hold programs back from a release, and strip execute bits.
 
     sandbox-exec -f receive.sb -D STAGE=<stage> \
         /usr/bin/python3 -I programs.py <stage> hold|program

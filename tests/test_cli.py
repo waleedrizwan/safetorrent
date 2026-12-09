@@ -36,7 +36,7 @@ case "$1" in
         if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-4} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
         else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
       refresh-defs|rescan|vpn) echo "$1" >> "$FAKE_LOG.vm" ;;
-      # K-1: the VM asks for lookups and gets the Mac's answers on stdin.
+      # The VM asks for lookups and gets the Mac's answers on stdin.
       lookups) echo "$1" >> "$FAKE_LOG.vm"; req=${FAKE_LOOKUPS:-}; [[ -n "$req" ]] || req='{"vt": []}'; echo "$req" ;;
       apply-lookups) cat > "$FAKE_LOG.answer"; echo '{}' ;;
       manifest)
@@ -86,7 +86,7 @@ class VmConfig(unittest.TestCase):
 
     def test_keys_and_download_folder_stay_on_the_mac(self):
         base = "VT_API_KEY=abc\nDOWNLOAD_DIR=~/Secret Place\nANTHROPIC_API_KEY=sk-ant-xyz\nSEED_MINUTES=5\n"
-        for review in ("AI_REVIEW=no\n", "AI_REVIEW=yes\n"):  # K-1: the Mac makes the lookups either way
+        for review in ("AI_REVIEW=no\n", "AI_REVIEW=yes\n"):  # the Mac makes the lookups either way
             with self.subTest(review):
                 sent = self.sync(base + review)
                 self.assertNotIn("sk-ant-xyz", sent)
@@ -123,7 +123,7 @@ class ReleaseBase(unittest.TestCase):
         }
 
     def expired_hold(self, verdict):
-        """The 24-hour hold (S-3) as already over, for the verdict the VM reports."""
+        """The 24-hour hold as already over, for the verdict the VM reports."""
         holds = self.home / ".config" / "safetorrent" / "holds"
         holds.mkdir(parents=True, exist_ok=True)
         (holds / RID).write_text(f"0 {verdict}\n")

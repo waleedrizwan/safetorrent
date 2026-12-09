@@ -36,8 +36,8 @@ DEFAULTS = {
     "AI_REVIEW": "no",
     "DNS_RESOLVER": "1.1.1.1",
 }
-# K-1: API keys stay on the Mac. A config that still has them (an older Mac side) is
-# stored and read without them; the Mac makes the calls that need them.
+# API keys stay on the Mac. If a config sent to the VM still has them, they're dropped
+# when it's stored and read; the Mac makes the calls that need them.
 SECRET_KEYS = ("VT_API_KEY", "ANTHROPIC_API_KEY")
 SECRET_LINE = re.compile(r"^\s*(?:export\s+)?(?:" + "|".join(SECRET_KEYS) + r")\s*=")
 

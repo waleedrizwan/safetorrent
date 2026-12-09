@@ -77,7 +77,7 @@ def disk_check(free: int) -> tuple[Any, ...]:
 
 
 def quarantine_disk_ok(mounts_text: str | None = None) -> bool:
-    """/srv/quarantine is its own filesystem, mounted noexec,nosuid,nodev (V-1)."""
+    """/srv/quarantine is its own filesystem, mounted noexec,nosuid,nodev."""
     if mounts_text is None:
         try:
             mounts_text = Path("/proc/mounts").read_text()

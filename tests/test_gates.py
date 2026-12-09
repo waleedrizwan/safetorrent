@@ -208,7 +208,7 @@ class GetIsGatedOnTheMac(CliBase):
 
 
 class SealedSystemDisk(CliBase):
-    """V-1: every job starts from the sealed system disk; a failed restore blocks downloads."""
+    """Every job starts from the sealed system disk; a failed restore blocks downloads."""
 
     def test_get_starts_from_the_sealed_disk(self):
         self.st("get", "magnet:?xt=urn:btih:" + "a" * 40)  # the gate still fails afterwards (wg0 down)

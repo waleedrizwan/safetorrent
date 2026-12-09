@@ -1,4 +1,4 @@
-"""K-1: the lookups that need API keys, made on the Mac so the keys never enter the VM.
+"""The lookups that need API keys, made on the Mac so the keys never enter the VM.
 
     lookups.py vt  < {"vt": [sha256, ...]}   ->  {"nokey": bool, "results": {sha: [status, stats, dates]}}
     lookups.py ai  < Messages API request    ->  the API's reply, or {"st_error": "..."}
