@@ -359,6 +359,19 @@ class VirusTotalVerdicts(unittest.TestCase):
         f, _ = self.scan({"app/data.zip": b"PK9"}, {"data.zip": ("found", clean, {"first_seen": now})})
         self.assertEqual(st.max_level(f), st.INFO)
 
+    def test_zero_detections_from_engines_that_didnt_look_is_unvouched(self):
+        # Audit: results that were all "type-unsupported" or "timeout" counted as clean.
+        for stats, unvouched in (
+            ({"malicious": 0, "type-unsupported": 60, "timeout": 10}, True),
+            ({"malicious": 0, "undetected": 5, "harmless": 5, "timeout": 60}, True),
+            ({"malicious": 0, "undetected": 15, "harmless": 5}, False),
+        ):
+            with self.subTest(stats):
+                f, _ = self.scan({"app/setup.exe": b"MZ10"}, {"setup.exe": ("found", stats)})
+                self.assertEqual(any(x.get("unvouched") and x["level"] == st.WARN for x in f), unvouched, f)
+        f, _ = self.scan({"app/data.zip": b"PK11"}, {"data.zip": ("found", {"type-unsupported": 70})})
+        self.assertEqual(st.max_level(f), st.INFO)  # only programs need a real second opinion
+
     def test_rejected_key(self):
         f, _ = self.scan({"a/x.exe": b"MZ6"}, {"x.exe": ("badkey", None)})
         self.assertIn("rejected the API key", f[-1]["msg"])
@@ -457,7 +470,7 @@ class Authenticode(unittest.TestCase):
         self.assertTrue(all(len(line) <= 64 for line in pem.splitlines()))
         self.assertEqual(st.base64.b64decode("".join(pem.splitlines()[1:-1])), der)
 
-    def outcome(self, first, second="", fetched=True):
+    def outcome(self, first, second="", fetched=True, certs=None):
         """authenticode() with canned osslsigncode output and a stand-in for curl."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -470,6 +483,10 @@ class Authenticode(unittest.TestCase):
                     if fetched:
                         Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
                     return subprocess.CompletedProcess(cmd, 0 if fetched else 22, b"", b"")
+                if inner[:2] == ["osslsigncode", "extract-signature"]:
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                if inner[0] == "openssl":
+                    return subprocess.CompletedProcess(cmd, 0, self.CODE_CERTS if certs is None else certs, "")
                 verified = "-CRLfile" in inner
                 text = second if verified else first
                 return subprocess.CompletedProcess(cmd, 0 if verified and "Succeeded" in text else 1, text, "")
@@ -498,6 +515,52 @@ class Authenticode(unittest.TestCase):
         self.assertEqual(self.outcome("Calculated message digest : AB  MISMATCH!!!\nFailed\n")[0], ("tampered", ""))
         self.assertEqual(self.outcome(self.SIGNED, "certificate revoked\nFailed\n")[0][0], "invalid")
         self.assertEqual(self.outcome(self.SIGNED, fetched=False)[0][0], "invalid")
+
+    def test_root_doesnt_follow_a_link_planted_at_the_crl_file(self):
+        # Audit: work/ is the torrent user's; a link at crls.pem had root write CRL lines anywhere.
+        with tempfile.TemporaryDirectory() as tmp:
+            work, victim = Path(tmp) / "work", Path(tmp) / "victim"
+            work.mkdir()
+            victim.write_bytes(b"untouched")
+
+            def run(cmd, **kw):
+                inner = cmd[cmd.index("--") + 1 :]
+                if inner[0] == "curl":
+                    Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
+                    (work / "crls.pem").symlink_to(victim)  # the compromised curl plants the link
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return subprocess.CompletedProcess(cmd, 1, self.SIGNED, "")
+
+            real_unlink = Path.unlink
+
+            def racing_unlink(path, *a, **kw):  # and re-plants it right after root removes it
+                real_unlink(path, *a, **kw)
+                if path.name == "crls.pem":
+                    path.symlink_to(victim)
+
+            with mock.patch.object(st, "run", side_effect=run), mock.patch.object(Path, "unlink", racing_unlink):
+                state, _why = st.authenticode(work, work / "x.exe", work, work / "roots.pem")
+            self.assertEqual(state, "invalid")
+            self.assertEqual(victim.read_bytes(), b"untouched")
+
+    # Trimmed `openssl pkcs7 -print_certs -text -noout` (OpenSSL 3) of test certificates.
+    CODE_CERTS = "Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                Code Signing\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n"
+    TLS_CERTS = "Certificate:\n        Subject: C=GB, O=Simon, Tatham Ltd, CN=Simon Tatham\n            X509v3 Extended Key Usage: \n                TLS Web Server Authentication\n            X509v3 Basic Constraints: \n                CA:FALSE\nCertificate:\n        Subject: CN=Test Root\n            X509v3 Basic Constraints: critical\n                CA:TRUE\n"
+    TSA_CERT = "Certificate:\n            X509v3 Extended Key Usage: critical\n                Time Stamping\n"
+
+    def test_only_certificates_for_signing_programs_count(self):
+        self.assertTrue(st.signed_for_code(self.CODE_CERTS))
+        self.assertTrue(st.signed_for_code(self.CODE_CERTS + self.TSA_CERT))
+        # Audit: a free website certificate chains to the same roots.
+        self.assertFalse(st.signed_for_code(self.TLS_CERTS))
+        self.assertFalse(st.signed_for_code(self.TLS_CERTS + self.CODE_CERTS))  # a decoy alongside doesn't help
+        self.assertFalse(st.signed_for_code(""))
+
+    def test_valid_chain_with_a_website_certificate_is_invalid(self):
+        ok = "Signer #0:\n\t\tSubject: /CN=example.com\nSignature verification: ok\nSucceeded\n"
+        (state, why), _ = self.outcome(self.SIGNED, ok, certs=self.TLS_CERTS)
+        self.assertEqual(state, "invalid")
+        self.assertIn("isn't one for signing programs", why)
 
     def test_vouching_only_touches_unvouched_windows_programs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -537,6 +600,27 @@ class ExtraSignatures(unittest.TestCase):
             self.assertIn(spam, off)
         for kept in ("badmacro", "malwarehash", "rogue", "winnow_malware"):
             self.assertNotIn(kept, off)
+
+    def test_no_list_that_can_whitelist_files_or_switch_signatures_off(self):
+        # Audit: .fp and .ign2 lists from a third-party mirror could blind ClamAV.
+        off = {line.split()[0][4:] for line in st.fangfrisch_conf().splitlines() if line.startswith("url_")}
+        self.assertIn("malwareexpert_fp", off)
+        self.assertIn("sigwhitelist", off)
+        self.assertFalse([n for n in st.EXTRA_SIGNATURES if n.endswith((".fp", ".ign", ".ign2", ".sfp"))])
+
+    def test_whitelists_left_by_earlier_versions_are_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)
+            for name in ("sigwhitelist.ign2", "malware.expert.fp", "badmacro.ndb"):
+                (db / name).write_text("x")
+            with (
+                mock.patch.object(st, "CLAMAV_DB", db),
+                mock.patch.object(st, "FANGFRISCH_CONF", db / "conf"),
+                mock.patch.object(st, "FANGFRISCH_DB", db / "f" / "db.sqlite"),
+                mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                st.update_extra_signatures()
+            self.assertEqual(sorted(p.name for p in db.iterdir() if p.is_file()), ["badmacro.ndb", "conf"])
 
 
 class AiReview(unittest.TestCase):

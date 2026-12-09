@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import hmac
 import json
 import os
@@ -274,10 +275,39 @@ def vm_age_check() -> dict[str, Any] | None:
     }
 
 
+CHECK_STATES = {"ok", "warn", "block"}
+
+
+def sanitize_health(raw: object) -> dict[str, Any]:
+    """The VM's health report, checked like sanitize_item: it goes into the page."""
+    h: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    checks: list[dict[str, Any]] = []
+    raw_checks = h.get("checks")
+    for c in raw_checks if isinstance(raw_checks, list) else []:
+        if isinstance(c, dict):
+            checks.append(
+                {
+                    "id": str(c.get("id") or ""),
+                    "state": c["state"] if c.get("state") in CHECK_STATES else "block",
+                    "title": str(c.get("title") or ""),
+                    "detail": str(c.get("detail") or ""),
+                    "fix": c["fix"]
+                    if isinstance(c.get("fix"), str) and re.fullmatch(r"[a-z_]{1,32}", c["fix"])
+                    else None,
+                }
+            )
+    # Anything unreadable blocks downloads rather than allowing them.
+    return {
+        **h,
+        "checks": checks,
+        "blocked": h.get("blocked") is not False or any(c["state"] == "block" for c in checks),
+    }
+
+
 def refresh_health() -> None:
     """Ask the VM for its safety checks and add the Mac-side ones."""
     try:
-        health = guest("health", timeout=90)
+        health = sanitize_health(guest("health", timeout=90))
         age = vm_age_check()
         if isinstance(health, dict) and isinstance(health.get("checks"), list) and age:
             health["checks"].append(age)
@@ -361,6 +391,14 @@ def sanitize_item(raw: object) -> dict[str, Any] | None:
     if "release_verdict" in m:  # older agents don't send it; the page then goes by the scan verdict
         m["release_verdict"] = m["release_verdict"] if m["release_verdict"] in RELEASE_VERDICTS else "SUSPICIOUS"
     m["auto_release"] = m.get("auto_release") is not False
+    if m.get("progress") is not None:
+        p = m["progress"] if isinstance(m["progress"], dict) else {}
+        m["progress"] = {
+            **{k: str(v) for k, v in p.items() if isinstance(v, (str, int, float))},
+            "percent": min(count(p.get("percent")), 100),
+            "peers": count(p.get("peers")),
+            "seeding": p.get("seeding") is True,
+        }
     return m
 
 
@@ -747,6 +785,17 @@ def api_session(body: Body) -> dict[str, Any]:
     return {"token": TOKEN}
 
 
+def ping_answer(query: str) -> str:
+    """With ?nonce=<hex>, prove this server knows the token without revealing it, so the
+    launcher only hands the token to SafeTorrent's own server. Any local user can listen
+    on the port while this server is down.
+    """
+    m = re.fullmatch(r"nonce=([0-9a-f]{32,64})", query)
+    if not m:
+        return "safetorrent"
+    return "safetorrent " + hmac.new(TOKEN.encode(), m.group(1).encode(), hashlib.sha256).hexdigest()
+
+
 ROUTES = {
     ("GET", "/api/state"): api_state,
     ("POST", "/api/refresh"): api_refresh,
@@ -810,9 +859,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self, method: str) -> None:
         """Serve one request."""
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/ping":
-            return self.send(200, b"safetorrent", "text/plain")
+            return self.send(200, ping_answer(query).encode(), "text/plain")
         if not self.allowed(path):
             return self.json(403, {"error": "Not allowed. Open SafeTorrent from its app icon."})
         if method == "GET" and path in STATIC:

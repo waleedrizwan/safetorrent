@@ -11,7 +11,9 @@ program with macOS's own code-signing tools:
 
   - an app or installer must pass Gatekeeper's assessment (signed by a developer Apple
     knows, notarized, and unmodified since signing; cracked apps fail this);
-  - a loose program must carry a valid Developer ID or Apple signature.
+  - a loose program must carry a valid Developer ID or Apple signature;
+  - anything else a double-click runs (a .command or .jar, an executable script) has no
+    signature macOS can check, so nothing here can vouch for it, and it's held.
 
 Prints what it found and exits 1 if anything should stop the release (the caller can
 override with --force), 0 otherwise. Nothing here opens or runs the files' code.
@@ -45,6 +47,8 @@ TRUSTED_AUTHORITIES = (
     "macOS Software Signing",
 )
 MAX_CODE_ITEMS = 500
+# What a double-click in Finder runs, or installs, with no code signature to check.
+CLICK_TO_RUN = {"command", "tool", "jar", "workflow", "action", "shortcut", "fileloc"}
 TIMEOUT = 120
 
 
@@ -149,6 +153,29 @@ def code_items(stage: Path) -> list[tuple[str, str]]:
     return sorted(items)
 
 
+def unsigned_runnables(stage: Path, files: list[tuple[str, int]]) -> list[str]:
+    """Paths (bundles whole) a double-click runs that macOS can't check a signature on:
+    the CLICK_TO_RUN types, and any executable file with no extension (Finder runs those
+    in Terminal) that isn't a Mac program (code_items checks those).
+    """
+    out: set[str] = set()
+    for rel, _size in files:
+        ext = st.ext_of(rel)
+        if ext in CLICK_TO_RUN:
+            parts = rel.split("/")
+            # The outermost folder of that type is the bundle; a loose file is itself.
+            top = next((i for i, part in enumerate(parts[:-1]) if st.ext_of(part + "/x") == ext), len(parts) - 1)
+            out.add("/".join(parts[: top + 1]))
+        elif not ext and os.stat(stage / rel, follow_symlinks=False).st_mode & 0o111:
+            try:
+                head = st.read_head(stage / rel, 8)
+            except OSError:
+                continue
+            if not head.startswith(MACHO):
+                out.add(rel)
+    return sorted(out)
+
+
 def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
     """Return the Mac's own findings for a staged copy, from names, contents and signatures."""
     files = st.walk_files(stage)
@@ -156,6 +183,16 @@ def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = st.check_names(files, category, name, inner=True)
     for rel, _size in files:
         findings += st.sniff(rel, st.read_head(stage / rel), category)
+    findings += [
+        st.finding(
+            st.WARN,
+            rel,
+            "opens as a program or script with a double-click, and macOS has no "
+            "signature to check on it, so nothing on your Mac vouches for it",
+            unvouched=True,
+        )
+        for rel in unsigned_runnables(stage, files)
+    ]
     items = code_items(stage)
     if len(items) > MAX_CODE_ITEMS:
         return [*findings, st.finding(st.DANGER, "", f"{len(items)} programs: too many to check signatures for")]

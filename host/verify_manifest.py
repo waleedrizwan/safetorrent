@@ -11,14 +11,18 @@ otherwise prints what's wrong and exits 1. Runs on macOS's own Python 3.9.
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from typing import Any, NoReturn
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
 
 def fail(msg: str) -> NoReturn:
     """Print the message and exit with status 1."""
-    print(msg, file=sys.stderr)
+    # Paths come from the VM's manifest: no escape sequences into the terminal.
+    print(CONTROL.sub("?", msg), file=sys.stderr)
     sys.exit(1)
 
 

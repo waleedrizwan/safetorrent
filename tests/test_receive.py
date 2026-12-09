@@ -1,6 +1,7 @@
 """Tests for host/receive.py, which unpacks the VM's tar stream on the Mac. The VM
 is untrusted, so the stream is built here with every kind of hostile member."""
 
+import importlib.util
 import io
 import json
 import os
@@ -11,12 +12,37 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RECEIVE = ROOT / "host" / "receive.py"
 PROFILE = ROOT / "host" / "receive.sb"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def sandbox(stage: str, python_home: str = "") -> list[str]:
+    """sandbox-exec with receive.sb's parameters, as `safetorrent` passes them. python_home:
+    where the Python under test lives, if not the one /usr/bin/python3 runs."""
+
+    def real(p):
+        return os.path.realpath(p)
+
+    dev = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, check=False).stdout.strip()
+    tmp = subprocess.run(
+        ["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    return [
+        SANDBOX_EXEC,
+        "-f",
+        str(PROFILE),
+        "-D",
+        f"STAGE={stage}",
+        "-D",
+        f"TMP={real(tmp)}",
+        "-D",
+        f"DEVELOPER={real(python_home or dev or '/Library/Developer/CommandLineTools')}",
+    ]
 
 
 def tar_of(members) -> bytes:
@@ -80,6 +106,7 @@ class Receive(unittest.TestCase):
             "fifo": [("pipe", tarfile.FIFOTYPE, b"")],
             "char device": [("dev", tarfile.CHRTYPE, b"")],
             "escape sequence in name": [("Show\x1b]52;c;x\x07.mkv", tarfile.REGTYPE, b"x")],
+            "8-bit escape in name": [("Show\x9b2J.mkv", tarfile.REGTYPE, b"x")],
             "duplicate overwrites": [("a", tarfile.REGTYPE, b"first"), ("a", tarfile.REGTYPE, b"second")],
         }
         for label, members in cases.items():
@@ -100,6 +127,26 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn(b"more than was scanned", res.stderr)
         self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_more_than_the_disk_can_hold_is_refused_before_writing(self):
+        # Audit: the limit is the VM's own manifest total, so a compromised VM could fill the disk.
+        free = shutil.disk_usage(self.stage).free
+        self.scanned(free)
+        res = self.receive(tar_of([("a.mkv", tarfile.REGTYPE, b"x")]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(b"not enough free space", res.stderr)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_too_many_entries_is_refused(self):
+        spec = importlib.util.spec_from_file_location("receive", RECEIVE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        stream = io.BytesIO(tar_of([(f"d{i}", tarfile.DIRTYPE, b"") for i in range(6)]))
+        with (
+            unittest.mock.patch.object(mod, "MAX_ENTRIES", 5),
+            self.assertRaisesRegex(mod.Refused, "more than 5 files and folders"),
+        ):
+            mod.receive(str(self.stage), 10, stream)
 
     def test_truncated_stream_is_refused(self):
         data = tar_of([("a.mkv", tarfile.REGTYPE, b"x" * 100000)])
@@ -145,7 +192,7 @@ class Receive(unittest.TestCase):
         stage = os.path.realpath(self.stage)
         probe = f"open({str(target)!r}, 'w').write('x')"
         res = subprocess.run(
-            [SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}", "/usr/bin/python3", "-I", "-c", probe],
+            [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe],
             capture_output=True,
             text=True,
             timeout=60,
@@ -155,11 +202,48 @@ class Receive(unittest.TestCase):
         self.assertIn("Operation not permitted", res.stderr)
         self.assertFalse(target.exists())
         # The real receiver works under the same profile.
-        res = self.receive(
-            tar_of([("a.mkv", tarfile.REGTYPE, b"x")]), SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}"
-        )
+        res = self.receive(tar_of([("a.mkv", tarfile.REGTYPE, b"x")]), *sandbox(stage, sys.base_prefix))
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.stage / "a.mkv").read_bytes(), b"x")
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC), "needs macOS's sandbox-exec")
+    def test_sandbox_runs_nothing_else_and_writes_nothing_else(self):
+        """Audit: the xcrun_db rule matched that name in any folder (~/Library/LaunchAgents
+        included), and (allow default) let code in the sandbox start other programs."""
+        stage = os.path.realpath(self.stage)
+        outside = self.tmp / "out" / "xcrun_db.plist"
+        for probe in (
+            f"open({str(outside)!r}, 'w').write('x')",
+            "import subprocess; subprocess.run(['/bin/sh', '-c', 'true'])",
+            "import subprocess; subprocess.run(['/usr/bin/osascript', '-e', '1'])",
+            "import subprocess; subprocess.run(['/bin/launchctl', 'list'])",
+        ):
+            with self.subTest(probe):
+                res = subprocess.run(
+                    [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, res.stderr)
+                self.assertIn("Operation not permitted", res.stderr)
+        self.assertFalse(outside.exists())
+        res = subprocess.run(
+            [
+                *sandbox(stage),
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                "import subprocess; print(subprocess.run(['/usr/bin/codesign', '-dv', '/bin/ls'],"
+                " capture_output=True).returncode)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(res.stdout.strip(), "0", res.stderr)
 
 
 if __name__ == "__main__":

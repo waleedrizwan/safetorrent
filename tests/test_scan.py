@@ -150,8 +150,28 @@ class ExtractArchives(unittest.TestCase):
             "z.z01",
         ]
         archives = {n: {"files": {"ok.txt": b"hi"}} for n in names}
-        _out, fake = self.extract(archives, [(n, 10) for n in names])
+        out, fake = self.extract(archives, [(n, 10) for n in names])
         self.assertEqual(sorted(fake.extracted), ["m.part1.rar", "old.rar", "s.7z.001", "z.zip"])
+        self.assertEqual(out, [])
+
+    def test_later_volume_without_its_first_part_is_held(self):
+        # Audit: a lone archive named tool.part2.rar was never unpacked, so a new program
+        # inside skipped the hold that the same program in tool.rar gets.
+        names = ["tool.part2.rar", "x.r00", "y.z01", "w.002", "p.part02.rar"]
+        out, fake = self.extract(
+            {n: {"files": {"evil.exe": PE}} for n in names}, [(n, 10) for n in names], category="software"
+        )
+        self.assertEqual(fake.extracted, [])
+        for n in names:
+            with self.subTest(n=n):
+                f = self.at(out, n)[0]
+                self.assertEqual(f["level"], st.WARN)
+                self.assertTrue(f["unscanned"] and f["unvouched"])
+
+    def test_padded_first_part_is_recognised(self):
+        names = ["m.part01.rar", "m.part02.rar"]
+        out, fake = self.extract({n: {"files": {"ok.txt": b"hi"}} for n in names}, [(n, 10) for n in names])
+        self.assertEqual((out, fake.extracted), ([], ["m.part01.rar"]))
 
     def test_inner_files_get_name_and_content_checks(self):
         archives = {"a.zip": {"files": {"setup.exe": PE, "film.mp4": PE, "notes.txt": b"hello"}}}
@@ -167,6 +187,20 @@ class ExtractArchives(unittest.TestCase):
         out, fake = self.extract(archives, [("outer.zip", 100)])
         self.assertEqual(fake.extracted, ["outer.zip", "inner.zip"])
         self.assertEqual(self.at(out, "outer.zip.d/inner.zip.d/evil.lnk")[0]["level"], st.DANGER)
+
+    def test_records_only_the_folders_it_unpacked_into(self):
+        archives = {
+            "outer.zip": {"files": {"inner.zip": b"z", "big.pdf": b"%PDF", "big.pdf.d/x": b""}},
+            "inner.zip": {"files": {"a.txt": b"x"}},
+        }
+        fake = Fake7z(archives)
+        (self.root / "outer.zip").write_bytes(b"archive")
+        unpacked: set = set()
+        with mock.patch.object(st, "run", side_effect=fake):
+            st.extract_archives(
+                self.tmp, [("outer.zip", 100)], self.root, {"MAX_EXTRACT_GB": 20}, "docs", unpacked=unpacked
+            )
+        self.assertEqual(unpacked, {"outer.zip.d", "outer.zip.d/inner.zip.d"})
 
     def test_stops_after_three_levels(self):
         archives = {
@@ -270,6 +304,15 @@ class ExtractArchives(unittest.TestCase):
         self.assertEqual(fake.extracted, ["outer.zip"])
         self.assertEqual(list(victim.iterdir()), [])
 
+    def test_torrent_folder_named_like_the_unpack_folder_is_danger(self):
+        # Audit: a signed decoy at files/X/setup.zip.d/evil.exe vouched for the unsigned
+        # evil.exe unpacked from X/setup.zip, because findings name both the same way.
+        files = [("X/setup.zip", 100), ("X/setup.zip.d/evil.exe", 100)]
+        out, fake = self.extract({"setup.zip": {"files": {"evil.exe": PE}}}, files, category="software")
+        self.assertEqual([f["level"] for f in self.at(out, "X/setup.zip")], [st.DANGER])
+        self.assertIn("couldn't tell the two apart", self.at(out, "X/setup.zip")[0]["msg"])
+        self.assertEqual(fake.extracted, [])
+
     def test_unpack_folder_resolving_outside_quarantine_is_danger(self):
         # A link planted in a parent folder (mkdir -p runs as the torrent user, so it only gets that user's rights).
         elsewhere = self.tmp / "elsewhere"
@@ -327,9 +370,9 @@ class ClamAV(unittest.TestCase):
         mock.patch.object(st, "SCAN_LOCK", self.tmp / "scan.lock").start()
         self.addCleanup(mock.patch.stopall)
 
-    def scan(self, res, on_wait=None):
+    def scan(self, res, on_wait=None, unpacked=frozenset()):
         with mock.patch.object(st, "run", return_value=res) as run:
-            out = st.clamav_scan(self.d, on_wait)
+            out = st.clamav_scan(self.d, on_wait, unpacked=unpacked)
         self.cmd = run.call_args.args[0]
         return out
 
@@ -406,8 +449,21 @@ class ClamAV(unittest.TestCase):
 
     def test_oversized_image_that_was_unpacked_is_fine(self):
         (self.d / "extracted" / "os.iso.d").mkdir(parents=True)
-        out = self.scan(clam(2, self.line("files/os.iso", "Heuristics.Limits.Exceeded.MaxFileSize")))
+        out = self.scan(
+            clam(2, self.line("files/os.iso", "Heuristics.Limits.Exceeded.MaxFileSize")),
+            unpacked=frozenset({"os.iso.d"}),
+        )
         self.assertEqual(out, [])
+
+    def test_planted_folder_doesnt_pass_for_an_unpacked_one(self):
+        # Audit: an archive held a 600 MB big.pdf plus an empty big.pdf.d/, hiding "too large".
+        (self.d / "extracted" / "a.zip.d" / "big.pdf.d").mkdir(parents=True)
+        out = self.scan(
+            clam(2, self.line("extracted/a.zip.d/big.pdf", "Heuristics.Limits.Exceeded.MaxFileSize")),
+            unpacked=frozenset({"a.zip.d"}),
+        )
+        self.assertEqual(self.verdict(out), "WARNING", out)
+        self.assertTrue(out[0]["unscanned"])
 
     def test_size_limit_plus_a_real_error_is_incomplete(self):
         out = self.scan(
@@ -590,7 +646,7 @@ class TrustChecksum(unittest.TestCase):
             unscanned("extra.exe"),
             st.finding(st.WARN, "os.iso.d/x.lnk", "not a size problem"),
         ]
-        st.trust_checksum(findings)
+        st.trust_checksum(findings, {"os.iso.d"})
         self.assertEqual([f["level"] for f in findings], [st.INFO, st.INFO, st.INFO, st.WARN, st.WARN, st.WARN])
 
     def test_programs_virustotal_never_saw_inside_the_verified_file(self):
@@ -604,9 +660,18 @@ class TrustChecksum(unittest.TestCase):
             st.finding(st.DANGER, "os.iso.d/EFI/boot/grubaa64.efi", "flagged by 1/70 engines"),
             st.finding(st.INFECTED, "os.iso.d/tool.exe", "ClamAV detected Win.Trojan.Agent"),
         ]
-        st.trust_checksum(findings)
+        st.trust_checksum(findings, {"os.iso.d"})
         self.assertEqual([f["level"] for f in findings], [st.INFO, st.INFO, st.WARN, st.DANGER, st.INFECTED])
         self.assertEqual(st.SCAN_VERDICT[st.max_level(findings[:2])], "CLEAN")
+
+    def test_a_torrent_folder_named_like_the_verified_file_isnt_trusted(self):
+        # Audit: the checksum for X/app.exe also cleared X/app.exe.d/evil.exe from the torrent.
+        findings = [
+            st.finding(st.INFO, "X/app.exe", "matches ✓", verified=True),
+            st.finding(st.WARN, "X/app.exe.d/evil.exe", "never seen by VirusTotal", unvouched=True),
+        ]
+        st.trust_checksum(findings, set())
+        self.assertEqual(findings[1]["level"], st.WARN)
 
     def test_no_match_trusts_nothing(self):
         findings = [st.finding(st.WARN, "os.iso", "too large", unscanned=True)]

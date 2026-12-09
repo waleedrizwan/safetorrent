@@ -51,13 +51,51 @@ print(json.dumps({os.path.relpath(os.path.join(d, n), root): [os.path.getsize(os
       hashlib.sha256(open(os.path.join(d, n), "rb").read()).hexdigest()]
       for d, _, ns in os.walk(root) for n in ns if os.path.isfile(os.path.join(d, n))
       and not os.path.islink(os.path.join(d, n))}))' "$FAKE_VM_FILES"; fi ;;
-      mark-released) ;;
+      mark-released|last) ;;
       *) echo "unexpected guest call: $*" >&2; exit 9 ;;
     esac ;;
   copy) mkdir -p "$FAKE_LOG.pushed"; shift; while [[ $# -gt 1 ]]; do cp "$1" "$FAKE_LOG.pushed/"; shift; done ;;
   *) echo "unexpected limactl call: $*" >&2; exit 9 ;;
 esac
 """
+
+
+class VmConfig(unittest.TestCase):
+    """Audit: the whole Mac config went into the untrusted VM."""
+
+    def sync(self, config: str) -> str:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "bin").mkdir()
+        (tmp / "bin" / "limactl").write_text(FAKE_LIMACTL)
+        (tmp / "bin" / "limactl").chmod(0o755)
+        conf = tmp / "home" / ".config" / "safetorrent"
+        conf.mkdir(parents=True)
+        (conf / "config").write_text(config)
+        env = {
+            **os.environ,
+            "HOME": str(tmp / "home"),
+            "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}",
+            "FAKE_LOG": str(tmp / "log"),
+            "LC_ALL": "en_US.UTF-8",
+        }
+        res = subprocess.run(
+            [str(ROOT / "safetorrent"), "sync"], env=env, capture_output=True, text=True, timeout=30, check=False
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sent = tmp / "log.pushed" / "config"
+        self.assertEqual(stat.S_IMODE(sent.stat().st_mode), 0o600)
+        return sent.read_text()
+
+    def test_keys_and_download_folder_stay_on_the_mac(self):
+        base = "VT_API_KEY=abc\nDOWNLOAD_DIR=~/Secret Place\nANTHROPIC_API_KEY=sk-ant-xyz\nSEED_MINUTES=5\n"
+        for review in ("AI_REVIEW=no\n", "AI_REVIEW=yes\n"):  # K-1: the Mac makes the lookups either way
+            with self.subTest(review):
+                sent = self.sync(base + review)
+                self.assertNotIn("sk-ant-xyz", sent)
+                self.assertNotIn("abc", sent)
+                self.assertNotIn("Secret Place", sent)
+                self.assertIn("SEED_MINUTES=5", sent)
 
 
 class Release(unittest.TestCase):
@@ -247,6 +285,7 @@ class Release(unittest.TestCase):
             "Show\x7f",
             "x" * 256,
             "é" * 128,
+            "Show\x9b2J",
         ):
             with self.subTest(name=name):
                 self.log.unlink(missing_ok=True)
@@ -459,6 +498,19 @@ class Release(unittest.TestCase):
         self.log.unlink()
         self.env["FAKE_MANIFEST"] = str(self.manifest_of({"Show/ep1.mkv": video, "Show/ep2.mkv": video}))
         self.assert_mismatch_refused(self.release("scanned", "CLEAN"), "missing: Show/ep2.mkv")
+
+    def test_escape_sequences_in_the_manifest_dont_reach_the_terminal(self):
+        # Audit: the manifest comes from the VM, and missing paths were printed as they were.
+        video = (self.vm_files / "Show" / "ep1.mkv").read_bytes()
+        self.env["FAKE_MANIFEST"] = str(self.manifest_of({"Show/ep1.mkv": video, "Show/\x1b]52;c;aGk=\x07x": b""}))
+        res = self.release("scanned", "CLEAN")
+        self.assert_mismatch_refused(res, "missing: Show/?]52;c;aGk=?x")
+        self.assertNotIn("\x1b]", res.stderr)  # only the CLI's own colours
+
+    def test_status_from_the_vm_is_printed_safely(self):
+        res = self.release("scan\x1b]0;pwned\x07", "CLEAN")
+        self.assertIn("(status: scan????pwned?)", res.stderr)
+        self.assertNotIn("\x1b]", res.stderr)
 
     def test_hostile_stream_from_the_vm_writes_nothing_outside(self):
         """A compromised VM sends whatever it likes: a path out of the staging folder."""

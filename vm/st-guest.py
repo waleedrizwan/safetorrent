@@ -1613,14 +1613,35 @@ def unpackable(ext: str) -> bool:
     return kind_of(ext) == "archive" or ext in UNPACKABLE_IMAGES
 
 
-def later_volume(name: str) -> bool:
-    """Return True for the second or later volume of a multi-part archive (unpacked with the first)."""
+def first_volumes(name: str) -> set[str]:
+    """If `name` is a later volume of a multi-part archive, the names its first volume can
+    have (lower-case); otherwise empty.
+    """
+    name = name.lower()
     m = re.search(r"\.part(\d+)\.rar$", name)
-    return bool(
-        (m and int(m.group(1)) != 1)
-        or re.search(r"\.(r\d\d|z\d\d)$", name)
-        or (re.search(r"\.\d{3}$", name) and not name.endswith(".001"))
-    )
+    if m:
+        # WinRAR pads part numbers to the width of the last one: part1, part01, part001.
+        return set() if int(m.group(1)) == 1 else {name[: m.start()] + f".part{1:0{w}d}.rar" for w in (1, 2, 3, 4)}
+    if re.search(r"\.r\d\d$", name):
+        return {name[:-4] + ".rar"}
+    if re.search(r"\.z\d\d$", name):
+        return {name[:-4] + ".zip"}
+    if re.search(r"\.\d{3}$", name) and not name.endswith(".001"):
+        return {name[:-4] + ".001"}
+    return set()
+
+
+def volume_findings(rel: str, names: set[str]) -> tuple[bool, list[dict[str, Any]]]:
+    """For a later volume of a multi-part archive: (skip it, findings). Not one: (False, [])."""
+    first = first_volumes(rel)
+    if not first:
+        return False, []
+    if first & names:
+        return True, []  # 7z reads it along with the first
+    # Without its first part 7z can't open it, but a single archive can be named this
+    # way to dodge unpacking, and with it the checks on the programs inside.
+    msg = "part of a multi-part archive whose first part isn't here, so what's inside couldn't be checked"
+    return True, [finding(WARN, rel, msg, unscanned=True, unvouched=True)]
 
 
 def archive_listing(
@@ -1699,17 +1720,41 @@ def unpack_archive(
     return None, True
 
 
-def extract_archives(
-    d: Path, files: list[tuple[str, int]], root: Path, cfg: Config, category: str, *, depth: int = 0
+SHARED_FOLDER_MSG = (
+    "the torrent has its own folder named where this archive unpacks, "
+    "so the scan couldn't tell the two apart (possible tampering)"
+)
+
+
+def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only bookkeeping
+    d: Path,
+    files: list[tuple[str, int]],
+    root: Path,
+    cfg: Config,
+    category: str,
+    *,
+    depth: int = 0,
+    unpacked: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract archives (as the torrent user) so their contents get checked too."""
+    """Extract archives (as the torrent user) so their contents get checked too.
+
+    Adds the folders it unpacked into (relative to extracted/) to `unpacked`: the archive's
+    own files can include a folder with the same name, so only this list says which are real.
+    """
+    if unpacked is None:
+        unpacked = set()
     out: list[dict[str, Any]] = []
     sevenz = shutil.which("7z") or shutil.which("7zz")
     extracted_root = d / "extracted"
     max_bytes = int(cfg["MAX_EXTRACT_GB"]) * 1024**3
+    names = {rel.lower() for rel, _ in files}
     for rel, size in files:
         ext = ext_of(rel)
-        if not unpackable(ext) or later_volume(rel.lower()):
+        if not unpackable(ext):
+            continue
+        skip, problems = volume_findings(rel, names)
+        out += problems
+        if skip:
             continue
         # Programs are expected inside an OS image, as in a software torrent.
         inner_category = "software" if category == "iso" and ext in UNPACKABLE_IMAGES else category
@@ -1717,27 +1762,35 @@ def extract_archives(
             die("7-Zip isn't installed in the VM, so archives can't be checked; run `safetorrent setup`")
         src = root / rel
         dest = extracted_root / (rel + ".d") if depth == 0 else src.parent / (src.name + ".d")
-        unpacked, problem = archive_listing(d, sevenz, src, rel, size=size, max_bytes=max_bytes)
+        claimed, problem = archive_listing(d, sevenz, src, rel, size=size, max_bytes=max_bytes)
         if problem:
             out.append(problem)
             continue
-        problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=unpacked)
+        # Findings name files relative to files/ or extracted/, so the two must never share a
+        # path: a planted files/<archive>.d/x.exe would answer for the extracted one.
+        if depth == 0 and os.path.lexists(root / (rel + ".d")):
+            out.append(finding(DANGER, rel, SHARED_FOLDER_MSG))
+            continue
+        problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=claimed)
         if problem:
             out.append(problem)
         if not unpacked_ok:
             continue
-        out += unpacked_findings(d, dest, rel, cfg, inner_category, depth=depth)
+        unpacked.add(str(dest.relative_to(extracted_root)))
+        out += unpacked_findings(d, dest, rel, cfg, inner_category, depth=depth, unpacked=unpacked)
     return out
 
 
-def unpacked_findings(d: Path, dest: Path, rel: str, cfg: Config, category: str, *, depth: int) -> list[dict[str, Any]]:
+def unpacked_findings(  # noqa: PLR0913 - depth and unpacked are keyword-only bookkeeping
+    d: Path, dest: Path, rel: str, cfg: Config, category: str, *, depth: int, unpacked: set[str]
+) -> list[dict[str, Any]]:
     """Check what an archive unpacked to, and unpack the archives inside it (up to 3 deep)."""
     out: list[dict[str, Any]] = []
     inner = walk_files(dest)
     if inner:
         out += inspect_unprivileged(dest, category, "", d.name, inner=True, prefix=rel + ".d")
     if depth < 2:
-        nested = extract_archives(d, inner, dest, cfg, category, depth=depth + 1)
+        nested = extract_archives(d, inner, dest, cfg, category, depth=depth + 1, unpacked=unpacked)
         for f in nested:
             f["path"] = str(Path(rel + ".d") / f["path"])
         out += nested
@@ -1769,14 +1822,17 @@ def scan_lock(on_wait: Callable[[], object] | None = None) -> Iterator[None]:
         yield
 
 
-def too_big_for_clamav(d: Path, skipped: list[str]) -> list[dict[str, Any]]:
-    """Findings for files ClamAV skipped because of its size limits."""
+def too_big_for_clamav(skipped: list[str], unpacked: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    """Findings for files ClamAV skipped because of its size limits.
+
+    unpacked: the folders extract_archives unpacked into, whose contents ClamAV did scan.
+    """
     out: list[dict[str, Any]] = []
     media = 0
     for rel in skipped:
         if kind_of(ext_of(rel)) in MEDIA_KINDS:
             media += 1  # big videos are normal; sniff() already checked they really are media
-        elif not (d / "extracted" / (rel + ".d")).is_dir():  # unpacked: ClamAV scanned what's inside
+        elif rel + ".d" not in unpacked:  # unpacked: ClamAV scanned what's inside
             out.append(
                 finding(
                     WARN, rel, "too large for ClamAV to scan; only VirusTotal (if set up) checked it", unscanned=True
@@ -1804,9 +1860,10 @@ EXTRA_SIGNATURES = (
     "malware.expert.hdb",
     "malware.expert.ndb",
     "malware.expert.ldb",
-    "malware.expert.fp",
-    "sigwhitelist.ign2",
 )
+# .fp lists vouch for files and .ign2 lists switch signatures off, ClamAV's own included:
+# from a third-party mirror, one bad update could quietly blind the whole scan.
+NEVER_SIGNATURES = ("malware.expert.fp", "sigwhitelist.ign2")
 EXTRA_SIGNATURE_PREFIXES = ("Sanesecurity.", "winnow.")
 SANESECURITY_MIRROR = "https://mirror.rollernet.us/sanesecurity/"
 EXTRA_SIGNATURES_MAX_AGE_DAYS = 7
@@ -1868,6 +1925,9 @@ def update_extra_signatures() -> str | None:
     if not FANGFRISCH_CONF.exists() or FANGFRISCH_CONF.read_text() != fangfrisch_conf():
         FANGFRISCH_CONF.write_text(fangfrisch_conf())
         os.chmod(FANGFRISCH_CONF, 0o644)
+    for name in NEVER_SIGNATURES:  # downloaded by earlier versions
+        with contextlib.suppress(FileNotFoundError):
+            (CLAMAV_DB / name).unlink()
     run(["install", "-d", "-o", "clamav", "-g", "clamav", "-m", "770", str(FANGFRISCH_DB.parent)])
     if not FANGFRISCH_DB.exists():
         run(
@@ -1893,11 +1953,15 @@ def extra_signatures_check() -> tuple[Any, ...]:
 
 
 def clamav_scan(
-    d: Path, on_wait: Callable[[], object] | None = None, flagged: frozenset[str] = frozenset()
+    d: Path,
+    on_wait: Callable[[], object] | None = None,
+    flagged: frozenset[str] = frozenset(),
+    unpacked: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Scan the download with ClamAV, offline, and fail closed if any file went unscanned.
 
     flagged: paths already reported as password-protected, so they aren't reported twice.
+    unpacked: folders extract_archives unpacked into (see too_big_for_clamav).
     """
     daily = sorted(CLAMAV_DB.glob("daily.c[lv]d"))
     if not daily:
@@ -1920,7 +1984,7 @@ def clamav_scan(
         )
     parsed = parse_clamav_output(res.stdout, d, flagged)
     out += parsed.findings
-    out += too_big_for_clamav(d, parsed.skipped)
+    out += too_big_for_clamav(parsed.skipped, unpacked)
     out += unscanned_files(roots, parsed.reported)
     problem = clamav_unfinished(res, parsed)
     if problem:
@@ -2359,6 +2423,7 @@ def yara_scan(d: Path) -> list[dict[str, Any]]:
 
 VT_TOO_NEW_DAYS = 7  # antivirus engines usually need days to catch up with a new sample
 VT_TOO_OLD_DAYS = 365  # "0 detections" from a scan this old says little about today's signatures
+VT_MIN_ENGINES = 20  # engines that must have examined a program for "0 detections" to mean anything
 
 
 VT_STATUSES = ("found", "unknown", "badkey", "ratelimit", "error")
@@ -2544,6 +2609,13 @@ def vt_finding(  # noqa: PLR0911 - one return per verdict
         return finding(WARN, rel, f"{sus} engines on VirusTotal call it suspicious"), None
     if vt_freshness(kind, dates):
         return finding(WARN, rel, str(vt_freshness(kind, dates)), unvouched=True), None
+    looked = stats.get("undetected", 0) + stats.get("harmless", 0)
+    if kind == "exec" and looked < VT_MIN_ENGINES:
+        # "Unsupported type" or "timed out" from every engine is zero detections too.
+        msg = (
+            f"only {looked} antivirus engine(s) on VirusTotal actually examined this program, so no real second opinion"
+        )
+        return finding(WARN, rel, msg, unvouched=True), None
     return None, "clean"
 
 
@@ -2685,6 +2757,85 @@ def der_to_pem_crl(der: bytes) -> bytes:
     return b"-----BEGIN X509 CRL-----\n" + lines + b"\n-----END X509 CRL-----\n"
 
 
+def signed_for_code(certs_text: str) -> bool:
+    """Whether the certificates in a signature (`openssl pkcs7 -print_certs -text`) are
+    meant for signing programs. The CA file is the system's web (TLS) roots plus
+    Microsoft's, and osslsigncode before 2.11 doesn't check a certificate's purpose, so a
+    free website certificate would otherwise pass. Every end certificate must allow code
+    signing (or, for the timestamp's, timestamping), and at least one code signing.
+    """
+
+    def eku(cert: str) -> str:
+        m = re.search(r"X509v3 Extended Key Usage:[^\n]*\n\s*([^\n]*)", cert)
+        return m.group(1) if m else ""
+
+    certs = re.split(r"^Certificate:\s*$", certs_text, flags=re.M)[1:]
+    ends = [c for c in certs if not re.search(r"^\s*CA:TRUE\b", c, re.M)]
+    return any("Code Signing" in eku(c) for c in ends) and all(
+        "Code Signing" in eku(c) or "Time Stamping" in eku(c) for c in ends
+    )
+
+
+def fetch_crls(d: Path, verify_output: str, work: Path) -> bytes:
+    """Fetch the revocation lists a signature names, as the torrent user; returns them as PEM."""
+    crls = b""
+    for n, url in enumerate(sorted(set(CDP_RE.findall(verify_output)))[:MAX_CRLS]):
+        dest = work / f"crl-{n}.der"
+        got = run_step(
+            ["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30", "-o", str(dest), url],
+            step_unit("crl", d.name),
+            "RuntimeMaxSec=60",
+            *aria2_sandbox(work),
+            capture_output=True,
+        )
+        if got.returncode == 0:
+            try:
+                with open_nofollow(dest) as fh:
+                    crls += der_to_pem_crl(fh.read(5_000_001))
+            except OSError:
+                pass
+    return crls
+
+
+def save_crls(work: Path, crls: bytes) -> Path | None:
+    """Write the revocation lists for osslsigncode, never through a planted link; None if refused."""
+    # work/ belongs to the torrent user, so root must not follow anything planted there: a
+    # link at crls.pem would have root write lines of the CRL (attacker-chosen base64)
+    # into a file of the link's choosing. O_EXCL refuses any existing name, links included.
+    crl_file = work / "crls.pem"
+    with contextlib.suppress(FileNotFoundError):
+        crl_file.unlink()
+    try:
+        fd = os.open(crl_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        return None
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(crls)
+    return crl_file
+
+
+def code_signing_certificate(d: Path, path: Path, work: Path) -> bool:
+    """Return True if a verified signature's certificates are meant for signing programs."""
+    sig = work / "signature.pem"
+    run_step(
+        ["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
+        step_unit("authenticode", d.name),
+        "RuntimeMaxSec=300",
+        *offline_sandbox("512M", work),
+        capture_output=True,
+    )
+    certs = run_step(
+        ["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
+        step_unit("authenticode", d.name),
+        "RuntimeMaxSec=60",
+        *offline_sandbox("512M"),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    return certs.returncode == 0 and signed_for_code(certs.stdout)
+
+
 def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str]:
     """("valid", signer) | ("tampered", "") | ("unsigned", "") | ("invalid", why).
 
@@ -2718,34 +2869,20 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
 
     first = verify()
     text = first.stdout + first.stderr
-    if "No signature found" in text:
-        return "unsigned", ""
-    if "MISMATCH" in text:
-        return "tampered", ""
-    crls = b""
-    for n, url in enumerate(sorted(set(CDP_RE.findall(text)))[:MAX_CRLS]):
-        dest = work / f"crl-{n}.der"
-        got = run_step(
-            ["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30", "-o", str(dest), url],
-            step_unit("crl", d.name),
-            "RuntimeMaxSec=60",
-            *aria2_sandbox(work),
-            capture_output=True,
-        )
-        if got.returncode == 0:
-            try:
-                with open_nofollow(dest) as fh:
-                    crls += der_to_pem_crl(fh.read(5_000_001))
-            except OSError:
-                pass
-    if not crls:
-        return "invalid", "its certificate's revocation list couldn't be fetched"
-    crl_file = work / "crls.pem"
-    crl_file.write_bytes(crls)
-    os.chmod(crl_file, 0o644)
+    for marker, verdict in (("No signature found", "unsigned"), ("MISMATCH", "tampered")):
+        if marker in text:
+            return verdict, ""
+    crls = fetch_crls(d, text, work)
+    crl_file = save_crls(work, crls) if crls else None
+    if crl_file is None:
+        if not crls:
+            return "invalid", "its certificate's revocation list couldn't be fetched"
+        return "invalid", "its revocation list couldn't be saved for checking (possible tampering)"
     second = verify("-CRLfile", str(crl_file), "-TSA-CRLfile", str(crl_file))
     out = second.stdout + second.stderr
     if second.returncode == 0 and "Succeeded" in out:
+        if not code_signing_certificate(d, path, work):
+            return "invalid", "its certificate isn't one for signing programs"
         signer = re.search(r"Signer #0:\s*\n\s*Subject: .*?CN=([^/\n]+)", out)
         return "valid", signer.group(1).strip() if signer else "an identified publisher"
     why = "revoked" if "revoked" in out.lower() else "its certificate chain doesn't lead to a trusted root"
@@ -2941,14 +3078,19 @@ def verify_checksum(d: Path, expected: str) -> list[dict[str, Any]]:
     return [finding(DANGER, "", "no file matches the SHA-256 checksum you provided; the download may be tampered with")]
 
 
-def trust_checksum(findings: list[dict[str, Any]]) -> None:
+def trust_checksum(findings: list[dict[str, Any]], unpacked: frozenset[str] | set[str] = frozenset()) -> None:
     """A file that matches the publisher's checksum is the publisher's file, so ClamAV
     skipping it (or files inside it) for size, or VirusTotal never having seen a program
     inside it, isn't a reason to hold it back. Detections and other warnings still count.
+    "Inside it" means in the folder extract_archives unpacked it into (unpacked), never a
+    torrent folder that merely has the same name.
     """
     for v in [f["path"] for f in findings if f.get("verified")]:
+        inside = v + ".d/" if v + ".d" in unpacked else None
         for f in findings:
-            if (f.get("unscanned") or f.get("unvouched")) and (f["path"] == v or f["path"].startswith(v + ".d/")):
+            if (f.get("unscanned") or f.get("unvouched")) and (
+                f["path"] == v or (inside and f["path"].startswith(inside))
+            ):
                 f.update(level=INFO, msg=f["msg"] + "; matches the publisher's checksum")
 
 
@@ -3256,7 +3398,10 @@ def scan(d: Path, meta: dict[str, Any], cfg: Config, quiet: bool = False) -> int
         for rel in special_entries(d / "files")
     ]
     set_phase(d, meta, "Unpacking archives")
-    findings += extract_archives(d, files, d / "files", cfg, category)
+    unpacked: set[str] = set()
+    findings += extract_archives(d, files, d / "files", cfg, category, unpacked=unpacked)
+    # Kept for apply-lookups, which runs trust_checksum() later in another process.
+    meta["unpacked"] = sorted(unpacked)
     findings += packed_programs(d)
     # 7z restores the modes stored in the archive, so a file can arrive unreadable
     # (mode 000) and ClamAV, running as the torrent user, would silently skip it.
@@ -3272,7 +3417,7 @@ def scan(d: Path, meta: dict[str, Any], cfg: Config, quiet: bool = False) -> int
             print("Waiting for another virus scan to finish…", flush=True)
 
     locked = frozenset(f["path"] for f in findings if f.get("encrypted"))
-    findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked)
+    findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked, unpacked=frozenset(unpacked))
     set_phase(d, meta, "YARA rules")
     findings += yara_scan(d)
     # K-1: VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
@@ -3310,7 +3455,7 @@ def after_lookups(d: Path, meta: dict[str, Any], findings: list[dict[str, Any]],
     if meta.get("sha256"):
         set_phase(d, meta, "Checking the publisher's checksum")
         findings += verify_checksum(d, meta["sha256"])
-        trust_checksum(findings)
+        trust_checksum(findings, frozenset(meta.get("unpacked") or []))
     # After the checksum, so only programs nothing else vouched for are checked or looked up.
     set_phase(d, meta, "Checking Windows signatures")
     findings += authenticode_vouch(d, findings)

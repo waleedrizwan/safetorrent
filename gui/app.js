@@ -54,6 +54,7 @@ const forceChecked = new Set();
 
 /* ---------------- safety checks ---------------- */
 
+const CHECK_STATES = ["ok", "warn", "block"];
 const FIX_LABEL = {
   import_vpn: "Import new Proton file", enable_vpn: "Turn on the VPN",
   update: "Update now", settings: "Open settings",
@@ -77,7 +78,8 @@ function renderChecks() {
   const vpn = h.checks.find((c) => c.id === "vpn");
   $("gate-text").textContent = h.blocked ? "Downloads blocked"
     : "Downloads allowed" + (vpn && vpn.state === "ok" ? ", through Proton" : "");
-  $("checks").innerHTML = h.checks.map((c) => `
+  $("checks").innerHTML = h.checks.map((c) => ({ ...c, state: CHECK_STATES.includes(c.state) ? c.state : "block" }))
+    .map((c) => `
     <div class="check ${c.state}">
       <span class="mark ${c.state}" aria-label="${c.state === "ok" ? "passed" : c.state === "warn" ? "warning" : "blocking"}"></span>
       <div>
@@ -236,7 +238,7 @@ function renderItems() {
       </div>
       <div class="airlock">${chambers(m).map((c) => `
         <div class="chamber ${c.cls}">
-          <div class="bar"><div class="fill" style="${c.pct != null ? `width:${c.pct}%` : ""}"></div></div>
+          <div class="bar"><div class="fill" style="${c.pct != null ? `width:${Math.min(Math.max(Number(c.pct) || 0, 0), 100)}%` : ""}"></div></div>
           <div class="label">${c.label}</div><div class="state">${esc(c.state)}</div>
         </div>`).join("")}</div>
       ${progressLine(m) ? `<p class="item-msg">${esc(progressLine(m))}</p>` : ""}

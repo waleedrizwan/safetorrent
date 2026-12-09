@@ -197,6 +197,83 @@ class LaunchCodes(ServerBase):
         self.assertIn("-H @-", script)  # the token header goes to curl on stdin
 
 
+class LauncherProof(ServerBase):
+    """Audit: any local user could listen on the port while the server was down, and the
+    launcher sent the token to whatever answered /ping."""
+
+    def test_ping_proves_the_server_knows_the_token(self):
+        import hashlib
+        import hmac
+
+        nonce = "ab" * 16
+        status, _, _res = self.request("GET", f"/ping?nonce={nonce}", token=False)
+        self.assertEqual(status, 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/ping?nonce={nonce}")
+        body = conn.getresponse().read().decode()
+        conn.close()
+        self.assertEqual(
+            body, "safetorrent " + hmac.new(self.token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+        )
+        self.assertNotIn(self.token, body)
+
+    def launch(self, port: int, home: str) -> subprocess.CompletedProcess:
+        # A copy of the launcher, so its pkill only looks for a server.py under this temp folder.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (root / "gui").mkdir()
+        shutil.copy(ROOT / "gui" / "launch.sh", root / "gui" / "launch.sh")
+        stub = root / "bin"
+        stub.mkdir()
+        (stub / "open").write_text("#!/bin/sh\necho opened >&2\n")
+        (stub / "open").chmod(0o755)
+        env = dict(os.environ, HOME=home, SAFETORRENT_PORT=str(port), PATH=f"{stub}:/usr/bin:/bin")
+        return subprocess.run(
+            ["/bin/bash", str(root / "gui" / "launch.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def test_launcher_never_sends_the_token_to_an_impostor(self):
+        import http.server
+
+        got = []
+
+        class Impostor(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def handle_one(self):
+                got.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"safetorrent")
+
+            do_GET = do_POST = handle_one  # noqa: N815 - BaseHTTPRequestHandler's names
+
+        port = free_port()
+        fake = http.server.ThreadingHTTPServer(("127.0.0.1", port), Impostor)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        res = self.launch(port, self.home)  # self.home has this server's real token file
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("won't hand it its key", res.stderr)
+        self.assertNotIn("opened", res.stderr)
+        self.assertTrue(got)  # it did ask
+        for path, headers in got:
+            self.assertEqual(path.split("?")[0], "/ping")
+            self.assertFalse(any(self.token in v for v in headers.values()), headers)
+
+    def test_launcher_uses_a_server_that_proves_itself(self):
+        res = self.launch(self.port, self.home)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("opened", res.stderr)
+
+
 class PageScript(ServerBase):
     def test_script_is_a_file_and_inline_scripts_are_blocked(self):
         status, body, res = self.request("GET", "/app.js", token=False)
@@ -437,10 +514,23 @@ def hostile_state():
         "errors": {"abcdef0123": XSS},
         "health": {
             "blocked": True,
-            "checks": [{"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"}],
+            "checks": [
+                {"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"},
+                {"id": "disk", "state": 'warn"><img src="x', "title": "t", "detail": "d", "fix": None},
+            ],
         },
         "health_error": None,
-        "items": [item, stopped],
+        "items": [
+            item,
+            stopped,
+            dict(
+                item,
+                id="abcdef0125",
+                status="downloading",
+                scan=None,
+                progress={"percent": '5%"><img src="x', "done": "1"},
+            ),
+        ],
         "settings": {
             "vt_key_set": True,
             "vt_key_hint": XSS,
@@ -565,6 +655,40 @@ class UntrustedItems(ServerBase):
         )
         self.assertEqual(self.srv.sanitize_item(dict(base, release_verdict="<b>"))["release_verdict"], "SUSPICIOUS")
         self.assertNotIn("release_verdict", self.srv.sanitize_item(base))
+
+    def test_health_and_progress_are_checked_too(self):
+        # Audit: a check's state and a download's percent went into the page unescaped.
+        h = self.srv.sanitize_health(
+            {
+                "blocked": False,
+                "checks": [
+                    {
+                        "id": "vpn",
+                        "state": 'x"><button data-fix=update>',
+                        "title": 5,
+                        "detail": None,
+                        "fix": 'a" onclick="x',
+                    },
+                    "junk",
+                    {"id": "virusdb", "state": "ok", "title": "Fine", "detail": "", "fix": "update"},
+                ],
+            }
+        )
+        self.assertEqual([(c["state"], c["fix"]) for c in h["checks"]], [("block", None), ("ok", "update")])
+        self.assertEqual(h["checks"][0]["title"], "5")
+        self.assertTrue(h["blocked"])  # an unreadable check blocks downloads
+        self.assertTrue(self.srv.sanitize_health("nonsense")["blocked"])
+        m = self.srv.sanitize_item(
+            {
+                "id": self.ID,
+                "status": "downloading",
+                "progress": {"percent": '50%"><img src=x>', "peers": "<b>", "done": "1 GB"},
+            }
+        )
+        self.assertEqual((m["progress"]["percent"], m["progress"]["peers"], m["progress"]["done"]), (0, 0, "1 GB"))
+        self.assertEqual(
+            self.srv.sanitize_item({"id": self.ID, "progress": {"percent": 900}})["progress"]["percent"], 100
+        )
 
     def test_ordinary_items_pass_through(self):
         item = {

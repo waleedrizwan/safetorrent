@@ -22,8 +22,13 @@ import sys
 import tarfile
 from typing import IO, Any
 
-CONTROL = {chr(c) for c in range(32)} | {"\x7f"}
+CONTROL = {chr(c) for c in range(32)} | {chr(c) for c in range(0x7F, 0xA0)}  # C0, DEL and C1
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# The size limit comes from the VM's own manifest, so it's checked against the Mac too:
+# a compromised VM must not be able to fill the disk (often the startup disk) or its
+# file table, even for the moment before the partial copy is deleted.
+MAX_ENTRIES = 200_000
+SPARE_BYTES = 2 * 1024**3
 
 
 class Refused(Exception):
@@ -91,15 +96,30 @@ def write_file(stage_fd: int, parts: list[str], src: IO[bytes], member: tarfile.
             os.utime(out.fileno(), (mtime, mtime))
 
 
+def check_space(stage_fd: int, limit: int) -> None:
+    """Refuse the copy unless the Mac's disk has room for it plus SPARE_BYTES to spare."""
+    fs = os.fstatvfs(stage_fd)
+    free = fs.f_bavail * fs.f_frsize
+    if limit + SPARE_BYTES > free:
+        raise Refused(
+            f"not enough free space: it needs {limit // 1024**2:,} MB plus "
+            f"{SPARE_BYTES // 1024**3} GB spare, and {free // 1024**2:,} MB is free"
+        )
+
+
 def receive(stage: str, limit: int, stream: IO[bytes]) -> None:
     """Unpack the tar stream into the empty staging folder, enforcing the size limit."""
     stage_fd = os.open(stage, DIR_FLAGS)
     try:
         if os.listdir(stage_fd):
             raise Refused("the staging folder isn't empty")
-        total = 0
+        check_space(stage_fd, limit)
+        total = entries = 0
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for m in tar:
+                entries += 1
+                if entries > MAX_ENTRIES:
+                    raise Refused(f"more than {MAX_ENTRIES:,} files and folders")
                 parts = parts_of(m.name)
                 if m.isdir():
                     if parts:
@@ -128,7 +148,7 @@ def main() -> int:
     try:
         receive(sys.argv[1], scanned_total(sys.argv[2]), sys.stdin.buffer)
     except Refused as e:
-        print(f"refused the copy from the VM: {e}", file=sys.stderr)
+        print("refused the copy from the VM: " + "".join("?" if c in CONTROL else c for c in str(e)), file=sys.stderr)
         return 1
     return 0
 
