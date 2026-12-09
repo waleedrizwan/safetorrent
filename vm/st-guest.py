@@ -471,7 +471,8 @@ def now() -> str:
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    kw.setdefault("stdin", subprocess.DEVNULL)
+    if "input" not in kw:  # subprocess.run refuses stdin together with input
+        kw.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.run(cmd, **kw)
 
 

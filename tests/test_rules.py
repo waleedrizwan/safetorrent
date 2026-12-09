@@ -47,6 +47,17 @@ def bencode(v) -> bytes:
     return b"d" + b"".join(bencode(k) + bencode(v[k]) for k in sorted(v)) + b"e"
 
 
+class Run(unittest.TestCase):
+    def test_input_is_passed_to_the_command(self):
+        # iptables-restore gets its rules on stdin; run() must not also set stdin.
+        res = st.run(["cat"], input="rules\n", text=True, capture_output=True)
+        self.assertEqual(res.stdout, "rules\n")
+
+    def test_stdin_is_closed_by_default(self):
+        res = st.run(["cat"], text=True, capture_output=True)
+        self.assertEqual(res.stdout, "")
+
+
 class ParseTorrent(unittest.TestCase):
     def test_multi_file_and_infohash(self):
         info = {"name": "Show", "piece length": 16384, "pieces": b"x" * 20,
