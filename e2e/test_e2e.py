@@ -217,9 +217,9 @@ class Isolation(unittest.TestCase):
         base = "/srv/quarantine/st-e2e-sandbox"
         self.addCleanup(lambda: vm(f"rm -rf {base}", check=False))
         probe = (
-            "import importlib.util, subprocess, sys\n"
-            "spec = importlib.util.spec_from_file_location('st', '/opt/safetorrent/st-guest.py')\n"
-            "st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)\n"
+            "import subprocess, sys\n"
+            "sys.path.insert(0, '/opt/safetorrent')\n"
+            "import stguest as st\n"
             f"own = st.Path('{base}/a/extracted')\n"
             f"script = ('touch {base}/a/extracted/ok && echo own-ok; '\n"
             f"          'touch {base}/b/files/x && echo OTHER-WRITE; '\n"

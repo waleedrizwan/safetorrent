@@ -223,19 +223,27 @@ push() {
   local stage
   stage=$(mktemp -d)
   cp "$ROOT/vm/st-guest.py" "$stage/"
+  mkdir "$stage/stguest" && cp "$ROOT"/vm/stguest/*.py "$stage/stguest/"
   if [[ -f "$CONF" ]]; then (umask 077; vm_config > "$stage/config"); fi
   if [[ -f "$CONF_DIR/wg0.conf" ]]; then cp "$CONF_DIR/wg0.conf" "$stage/"; else touch "$stage/no-vpn-config"; fi
   for extra in "$@"; do cp "$extra" "$stage/"; done
-  limactl copy "$stage"/* "$VM:st-in/" >/dev/null
+  limactl copy -r "$stage"/* "$VM:st-in/" >/dev/null
   rm -rf "$stage"
 }
 
-# Run the VM agent as root. A freshly pushed agent is installed to /opt first
-# (root-owned, so background jobs never run a file the VM user could edit).
+# Run the VM agent as root. A freshly pushed agent (st-guest.py and its stguest
+# package) is installed to /opt first, root-owned, so background jobs never run a
+# file the VM user could edit. gui/server.py's GUEST_SH does the same.
+# shellcheck disable=SC2016  # expanded by the VM's shell, not here
 GUEST_SCRIPT='
     cd
     if [ -f st-in/st-guest.py ]; then
-      sudo install -D -m 755 st-in/st-guest.py /opt/safetorrent/st-guest.py && rm st-in/st-guest.py
+      o=/opt/safetorrent
+      sudo rm -rf $o/stguest.new && sudo install -d -m 755 $o/stguest.new &&
+        sudo install -m 644 st-in/stguest/*.py $o/stguest.new/ &&
+        sudo rm -rf $o/stguest && sudo mv $o/stguest.new $o/stguest &&
+        sudo install -D -m 755 st-in/st-guest.py $o/st-guest.py &&
+        rm -rf st-in/st-guest.py st-in/stguest
     fi
     exec sudo python3 /opt/safetorrent/st-guest.py "$@"'
 
