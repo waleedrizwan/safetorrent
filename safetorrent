@@ -233,14 +233,23 @@ guest() {
 # AI review request; the Mac makes the calls (host/lookups.py checks what the VM asked
 # for) and hands back the answers, which the VM folds into the verdict.
 lookups() {
-  local rid=$1 req ans ai
+  local rid=$1 req ans ai before after
+  before=$(guest release-info "$rid" | cut -f3) || return 1
   req=$(guest lookups "$rid") || return 1
   ans=$(VT_API_KEY="$VT_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" vt <<< "$req") || return 1
   ai=$(guest apply-lookups "$rid" --stage=vt <<< "$ans") || return 1
-  [[ "$ai" == "{}" ]] && return 0
-  echo "AI review of $rid…" >&2
-  ans=$(ANTHROPIC_API_KEY="$AI_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" ai <<< "$ai") || return 1
-  guest apply-lookups "$rid" --stage=ai <<< "$ans" >/dev/null
+  if [[ "$ai" != "{}" ]]; then
+    echo "AI review of $rid…" >&2
+    ans=$(ANTHROPIC_API_KEY="$AI_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" ai <<< "$ai") || return 1
+    guest apply-lookups "$rid" --stage=ai <<< "$ans" >/dev/null || return 1
+  fi
+  after=$(guest release-info "$rid" | cut -f3) || return 1
+  if [[ "$after" == "$before" ]]; then
+    echo "VirusTotal/AI lookups done: still $after."
+  else
+    echo "VirusTotal/AI lookups changed the result from $before to $after:"
+    guest report "$rid" | sed -n '/^Scan result/,$p'
+  fi
 }
 
 # Swap in a new WireGuard file; roll back if Proton doesn't accept it.
@@ -371,6 +380,12 @@ release() {
     *) [[ -n "$force" ]] || die "$rid was $verdict; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
   esac
 
+  # Where it goes, checked before the slow part: no rescan for a drive that isn't plugged in.
+  [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents.noindex), not: $DOWNLOAD_DIR"
+  if [[ "$DOWNLOAD_DIR" =~ ^/Volumes/([^/]+) ]] && [[ ! -d "/Volumes/${BASH_REMATCH[1]}" ]]; then
+    die "the drive ${BASH_REMATCH[1]} isn't connected, so $DOWNLOAD_DIR isn't available. Connect it, or change DOWNLOAD_DIR; $rid stays in quarantine."
+  fi
+
   # S-3: the day-long hold, then fresh definitions and a rescan that must agree.
   if [[ "$status" == scanned ]]; then
     record_hold "$rid" "$verdict"
@@ -389,10 +404,6 @@ release() {
     fi
   fi
 
-  [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents.noindex), not: $DOWNLOAD_DIR"
-  if [[ "$DOWNLOAD_DIR" =~ ^/Volumes/([^/]+) ]] && [[ ! -d "/Volumes/${BASH_REMATCH[1]}" ]]; then
-    die "the drive ${BASH_REMATCH[1]} isn't connected, so $DOWNLOAD_DIR isn't available. Connect it, or change DOWNLOAD_DIR; $rid stays in quarantine."
-  fi
   [[ "$DOWNLOAD_DIR" == *.noindex ]] || warn "DOWNLOAD_DIR doesn't end in .noindex, so Spotlight will open and index what's released there. Rename it, e.g. ${DOWNLOAD_DIR%/}.noindex"
   mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || die "can't create $DOWNLOAD_DIR; $rid stays in quarantine."
   # .noindex: Spotlight doesn't open files in here while they're still being checked.
@@ -531,12 +542,14 @@ cmd_get() {
   [[ -n "$id" ]] || exit 1
   info=$(guest release-info "$id")
   IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
-  [[ "$status" == scanned ]] || exit 0
+  case "$status" in
+    scanned) ;;
+    released|queued|downloading|downloaded) exit 0 ;;
+    *) die "$id didn't finish (status: $status). See: safetorrent report $id" ;;
+  esac
   lookups "$id" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $id"
   info=$(guest release-info "$id")
   IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
-  guest report "$id" | sed -n '/^Scan result/,$p'
-  echo
   echo
   if [[ "$verdict" == CLEAN && "$auto" == auto ]]; then
     record_hold "$id" "$verdict"
@@ -618,7 +631,6 @@ main() {
         if [[ "$status" == scanned ]]; then
           lookups "$1" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $1"
           info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
-          guest report "$1" | sed -n '/^Scan result/,$p'
         fi
         if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then
           record_hold "$1" "$verdict"; echo "Clean. Copy it after the hold with: safetorrent release $1"

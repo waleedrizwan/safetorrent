@@ -60,7 +60,8 @@ def vt(req, key: str, sleep=time.sleep) -> dict:
     for n, sha in enumerate(shas[:VT_MAX]):
         if n:
             sleep(15.5)  # free API tier: 4 lookups per minute
-        print(f"\rVirusTotal lookup {n + 1}/{min(len(shas), VT_MAX)}…", end="", file=sys.stderr, flush=True)
+        if sys.stderr.isatty():
+            print(f"\rVirusTotal lookup {n + 1}/{min(len(shas), VT_MAX)}…", end="", file=sys.stderr, flush=True)
         ans = vt_lookup(sha, key)
         if ans[0] == "ratelimit":
             sleep(61)
@@ -68,8 +69,8 @@ def vt(req, key: str, sleep=time.sleep) -> dict:
         results[sha] = ans
         if ans[0] == "badkey":
             break
-    if shas:
-        print("\r" + " " * 40 + "\r", end="", file=sys.stderr)
+    if shas and sys.stderr.isatty():
+        print("\r" + " " * 40 + "\r", end="", file=sys.stderr, flush=True)
     return {"nokey": False, "results": results}
 
 

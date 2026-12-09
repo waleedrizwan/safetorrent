@@ -216,3 +216,10 @@ class SealedSystemDisk(CliBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExitIpRetries(unittest.TestCase):
+    def test_exit_ip_is_tried_three_times_within_the_timeout(self):
+        # Right after a restore the tunnel can be slow to pass traffic (1 in 9 runs failed).
+        self.assertIn("for try in 1 2 3", gates.FACTS_SH)
+        self.assertGreaterEqual(gates.TIMEOUT, 3 * 15 + 2 * 5 + 20)

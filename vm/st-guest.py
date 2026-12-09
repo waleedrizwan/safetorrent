@@ -794,9 +794,18 @@ def public_ip_as_torrent_user() -> str | None:
     return ip if res.returncode == 0 and re.fullmatch(r"[\d.]+", ip) else None
 
 
-VPN_EXPIRED_HELP = ("Proton isn't accepting this WireGuard config (it has probably expired). "
-                    "Download a new one from account.protonvpn.com > WireGuard (GNU/Linux, a P2P server) "
-                    "and import it.")
+VPN_EXPIRED_HELP = ("Proton isn't answering this WireGuard config: the server may be down or blocked "
+                    "on this network, or the config has expired. Try again later, or download a new one from "
+                    "account.protonvpn.com > WireGuard (GNU/Linux, a P2P server) and import it.")
+VPN_NO_TRAFFIC_HELP = ("The VPN is connected (Proton answered recently), but traffic isn't getting through it. "
+                       "That points to this network or the VPN server, not an expired config. Try again later "
+                       "or pick another server.")
+
+
+def vpn_help(age: float | None) -> str:
+    """Why the VPN isn't passing traffic, from the last handshake: a recent one means Proton
+    accepts the config, so don't tell the person to replace it."""
+    return VPN_NO_TRAFFIC_HELP if age is not None and age < 180 else VPN_EXPIRED_HELP
 VPN_STATE = STATE_DIR / "vpn-state.json"
 
 
@@ -827,7 +836,7 @@ def vpn_up() -> str:
         run(["wg-quick", "up", "wg0"], capture_output=True)
         ip = public_ip_as_torrent_user()
     if not ip:
-        die(VPN_EXPIRED_HELP)
+        die(vpn_help(handshake_age()))
     VPN_STATE.write_text(json.dumps({"ip": ip, "at": time.time()}))
     return ip
 
@@ -1024,7 +1033,7 @@ def check_health(cfg: dict) -> dict:
             if ip:
                 add("vpn", "ok", "Proton VPN connected", f"Peers see {ip}, not your home IP")
             else:
-                add("vpn", "block", "Proton VPN isn't passing traffic", VPN_EXPIRED_HELP, "import_vpn")
+                add("vpn", "block", "Proton VPN isn't passing traffic", vpn_help(handshake_age()), "import_vpn")
     else:
         vpn_down()
         add("vpn", "block", "VPN is off", "Downloads need the VPN: other people in the torrent would see your real IP "
@@ -1152,7 +1161,7 @@ def download(d: Path, meta: dict, cfg: dict, background: bool = False) -> bool:
                 break
             except subprocess.TimeoutExpired:
                 if vpn_enabled(cfg) and not vpn_healthy():
-                    reason = "The VPN stopped passing traffic, so the download was stopped. " + VPN_EXPIRED_HELP
+                    reason = "The VPN stopped passing traffic, so the download was stopped. " + vpn_help(handshake_age())
                     break
     except KeyboardInterrupt:
         reason = "Stopped."

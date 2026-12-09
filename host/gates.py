@@ -27,7 +27,7 @@ MAX_HANDSHAKE_AGE = 180      # WireGuard re-handshakes every 2 minutes on a live
 MAX_DEFS_AGE_DAYS = 7
 SEAL_MAX_AGE_DAYS = 30
 IP_URL = "https://api.ipify.org"
-TIMEOUT = 60
+TIMEOUT = 90  # the exit-IP check can take three tries of 15 s
 
 # Fixed commands run as root in the guest. Each line is key=value; nothing the agent
 # computes is used. The exit IP is fetched as the torrent user, the one aria2 runs as.
@@ -38,7 +38,12 @@ echo "now=$(date +%s)"
 echo "defs=$(stat -c %Y /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null | sort -n | tail -1)"
 iptables -w -S ST_OUT 2>/dev/null | sed 's/^/ipt4=/'
 ip6tables -w -S ST_OUT 2>/dev/null | sed 's/^/ipt6=/'
-echo "exit_ip=$(runuser -u torrent -- curl -4 -s --max-time 15 https://api.ipify.org 2>/dev/null)"
+# Right after a restore the tunnel can take a moment to pass traffic: three tries.
+for try in 1 2 3; do
+  ip=$(runuser -u torrent -- curl -4 -s --max-time 15 https://api.ipify.org 2>/dev/null) && [ -n "$ip" ] && break
+  sleep 5
+done
+echo "exit_ip=$ip"
 """
 
 PRIVATE4 = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10"

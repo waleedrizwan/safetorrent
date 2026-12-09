@@ -765,3 +765,21 @@ class KeysStayOnTheMac(unittest.TestCase):
             scan = json.loads((d / "meta.json").read_text())["scan"]
         self.assertEqual((scan["verdict"], scan["lookups"], scan["at"]), ("CLEAN", "done", "t"))
         self.assertFalse(any(f.get("vt_pending") for f in scan["findings"]))
+
+
+class VpnHelp(unittest.TestCase):
+    def test_recent_handshake_means_the_config_is_fine(self):
+        self.assertIn("not an expired config", st.vpn_help(30))
+        for age in (None, 600):
+            self.assertIn("expired", st.vpn_help(age))
+            self.assertNotIn("not an expired config", st.vpn_help(age))
+
+
+class LookupProgress(unittest.TestCase):
+    def test_no_progress_line_when_not_a_terminal(self):
+        err = io.StringIO()
+        with mock.patch.object(lookups, "vt_lookup", return_value=["unknown", None, {}]), \
+                mock.patch.object(lookups.sys, "stderr", err):
+            out = lookups.vt({"vt": ["a" * 64, "b" * 64]}, "k", sleep=lambda _s: None)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(sorted(out["results"]), ["a" * 64, "b" * 64])
