@@ -1,4 +1,4 @@
-"""Tests for host/programs.py: programs stay in the VM unless released with --program (D-1, H-7, H-8)."""
+"""Tests for host/programs.py: programs stay in the VM unless released with --program."""
 
 import importlib.util
 import json

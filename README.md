@@ -1,5 +1,7 @@
 # safetorrent
 
+[![CI](https://github.com/waleedrizwan/safetorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/waleedrizwan/safetorrent/actions/workflows/ci.yml)
+
 I wanted to grab torrents on my Mac without trusting them, so this downloads
 them inside a throwaway Linux VM, scans them, and only copies them over if
 they come back clean.
@@ -31,13 +33,16 @@ There's also a small app (`safetorrent gui`) if you'd rather click than type.
 
 ## Setup
 
+You need a Mac with [Homebrew](https://brew.sh), a paid Proton VPN plan, and
+free disk space for your downloads (the VM's disks only take up what they use,
+up to 80 GB each). Then:
+
 ```bash
 ./safetorrent setup
 ```
 
-That installs Lima, builds the VM and puts `safetorrent` on your PATH. (Set up
-before YARA and media rebuilding were added? Run `safetorrent update` once to
-install them.) Then:
+That installs Lima (2.3 or later), builds the VM and puts `safetorrent` on your
+PATH. Then:
 
 - **VirusTotal (optional):** put a free API key in `~/.config/safetorrent/config` as `VT_API_KEY=…`.
 - **Proton VPN (required):** needs a paid plan and a P2P server. Drop the
@@ -134,6 +139,17 @@ your Mac, you're trusting the scan. A few specifics:
 python3 -m unittest discover -s tests      # fast, fakes the VM
 python3 -m unittest discover -s e2e -v     # real VM, needs setup done
 ```
+
+The same lint checks CI runs:
+
+```bash
+pip install -r requirements-dev.txt
+ruff format --check . && ruff check . && mypy
+pylint vm/st-guest.py vm/stguest gui/server.py gui/appserver host
+shellcheck safetorrent gui/launch.sh gui/make-app.sh
+```
+
+Found a way around a check? See [SECURITY.md](SECURITY.md).
 
 ## License
 

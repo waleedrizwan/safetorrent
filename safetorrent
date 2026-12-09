@@ -99,7 +99,7 @@ vm_age_note() {
   fi
 }
 
-# ---- sealed system disk (V-1)
+# Sealed system disk.
 # The VM's system disk is restored to a sealed copy after every job, so anything a
 # download did to the system (as root or not) is gone before the next one. Downloads
 # live on a separate disk (QDISK, mounted noexec at /srv/quarantine), which is kept.
@@ -212,7 +212,7 @@ ensure_vm() {
 }
 
 # The config the VM gets. Root in the VM can read it, and the VM is untrusted, so the
-# API keys stay on the Mac (K-1: the Mac makes the lookups) and the download folder (a
+# API keys stay on the Mac (it makes the lookups itself) and the download folder (a
 # path on this Mac) never goes in either.
 vm_config() {
   grep -vE '^[[:space:]]*(export[[:space:]]+)?(VT_API_KEY|ANTHROPIC_API_KEY|DOWNLOAD_DIR)[[:space:]]*=' "$CONF" || true
@@ -266,7 +266,7 @@ guest() {
   fi
 }
 
-# K-1: lookups that need an API key. The VM says which hashes to look up and builds the
+# Lookups that need an API key. The VM says which hashes to look up and builds the
 # AI review request; the Mac makes the calls (host/lookups.py checks what the VM asked
 # for) and hands back the answers, which the VM folds into the verdict.
 lookups() {
@@ -352,7 +352,7 @@ safe_name() {
   [[ -n "$1" && ${#1} -le 255 && "$1" != */* && "$1" != .* && "$1" != *[[:cntrl:]]* && "$1" != *$c1* ]]
 }
 
-# S-3: a download is copied no sooner than a day after the Mac first saw its scan, and
+# A download is copied no sooner than a day after the Mac first saw its scan, and
 # only after fresh definitions and a rescan give the same verdict. Recorded on the Mac
 # (the VM's own hold_until is only informational): "<first seen epoch> <verdict>".
 HOLD_SECONDS=86400
@@ -433,7 +433,7 @@ release() {
     die "the drive ${BASH_REMATCH[1]} isn't connected, so $DOWNLOAD_DIR isn't available. Connect it, or change DOWNLOAD_DIR; $rid stays in quarantine."
   fi
 
-  # S-3: the day-long hold, then fresh definitions and a rescan that must agree.
+  # The day-long hold, then fresh definitions and a rescan that must agree.
   if [[ "$status" == scanned ]]; then
     record_hold "$rid" "$verdict"
     local ends; ends=$(hold_ends "$rid") || die "the hold record for $rid is damaged; delete $HOLD_DIR/$rid to start the hold again"
@@ -491,7 +491,7 @@ release() {
     printf '%s\n' "$held"
   fi
   # After the Mac's own check (which still reports any program a lying VM let through):
-  # programs never leave through a normal release (D-1): found by content as well as
+  # programs never leave through a normal release: found by content as well as
   # name, they're dropped from the copy and stay in the VM. Everything left loses its
   # execute bit. With --program, everything is copied, but only a Mach-O file or app
   # that Apple's codesign and Gatekeeper both accept keeps its execute bit.

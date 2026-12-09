@@ -102,7 +102,7 @@ def vt_wanted(d: Path, cfg: filekinds.Config) -> list[str]:
 
 
 def vt_pending(d: Path) -> list[dict[str, Any]]:
-    """Stand-ins until the Mac has done the lookups (K-1: the key never enters the VM)."""
+    """Stand-ins until the Mac has done the lookups (the key never enters the VM)."""
     return [
         filekinds.finding(
             settings.WARN,

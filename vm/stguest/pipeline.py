@@ -133,7 +133,7 @@ def scan(d: Path, meta: dict[str, Any], cfg: filekinds.Config, quiet: bool = Fal
     findings += clamav.clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked, unpacked=frozenset(unpacked))
     fetching.set_phase(d, meta, "YARA rules")
     findings += yara_rules.yara_scan(d)
-    # K-1: VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
+    # VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
     # until then programs carry a stand-in that keeps them from being called clean.
     base = json.loads(json.dumps(findings))
     findings = after_lookups(d, meta, findings + reputation.vt_pending(d), cfg)
@@ -142,7 +142,7 @@ def scan(d: Path, meta: dict[str, Any], cfg: filekinds.Config, quiet: bool = Fal
     level = display.max_level(findings)
     # A rescan of something already copied keeps it "released": rescanning must not
     # make it look new and get it copied again.
-    # S-3: nothing CLEAN is copied until a day after the first scan, and then only after
+    # Nothing CLEAN is copied until a day after the first scan, and then only after
     # fresh definitions and a rescan (the Mac keeps its own record and enforces it too).
     meta.setdefault("hold_until", int(time.time()) + HOLD_SECONDS)
     meta.update(

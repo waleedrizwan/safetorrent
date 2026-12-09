@@ -90,7 +90,7 @@ def vm_config_gate(yaml_text: str) -> str | None:
 
 
 def seal_gate(sealed_at_text: str, sealed_exists: bool, revert_failed: bool, mac_now: float) -> str | None:
-    """The system disk has a sealed copy, recent enough, and the last restore worked (V-1, V-4)."""
+    """The system disk has a sealed copy, recent enough, and the last restore worked."""
     if revert_failed:
         return "the last restore of the VM's sealed disk failed: safetorrent reset (or safetorrent rebuild)"
     if not sealed_exists:

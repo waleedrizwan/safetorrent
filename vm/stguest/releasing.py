@@ -51,7 +51,7 @@ def scanned_meta(item_id: str) -> tuple[Path, dict[str, Any]]:
 
 
 def cmd_lookups(args: argparse.Namespace, cfg: filekinds.Config) -> int:
-    """What the Mac should look up for this scan (K-1: the API keys never enter the VM)."""
+    """What the Mac should look up for this scan (the API keys never enter the VM)."""
     d, _meta = scanned_meta(args.id)
     display.emit({"vt": reputation.vt_wanted(d, cfg)})
     return 0

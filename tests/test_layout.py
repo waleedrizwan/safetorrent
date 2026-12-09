@@ -53,7 +53,7 @@ class Precheck(Base):
 
 
 class ParsingRunsAsTheTorrentUser(Base):
-    """V-2: root never parses torrent data or file contents; each parser runs in a unit as `torrent`."""
+    """Root never parses torrent data or file contents; each parser runs in a unit as `torrent`."""
 
     def units(self, kind):
         return [c for c in self.commands() if c[0] == "systemd-run" and kind in c]

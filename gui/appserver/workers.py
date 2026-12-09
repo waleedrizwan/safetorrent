@@ -142,7 +142,7 @@ HOLD_SECONDS = 86400
 
 
 def hold_over(item_id: str, verdict: str) -> bool:
-    """S-3: the same day-long hold the CLI keeps (its record is "<first seen> <verdict>")."""
+    """The same day-long hold the CLI keeps (its record is "<first seen> <verdict>")."""
     hold_dir = basics.CONF_DIR / "holds"
     path = hold_dir / item_id
     try:
@@ -172,7 +172,7 @@ def items_worker() -> None:
                 for m in list(appstate.State.items):
                     verdict = (m.get("scan") or {}).get("verdict")
                     lookups = (m.get("scan") or {}).get("lookups")
-                    # K-1: the Mac makes the VirusTotal/AI calls (the keys never enter the VM).
+                    # The Mac makes the VirusTotal/AI calls, so the keys never enter the VM.
                     if m["status"] == "scanned" and lookups in ("pending", "ai"):
                         key = (m["id"], (m.get("scan") or {}).get("at"))
                         if key not in appstate.State.looked_up:

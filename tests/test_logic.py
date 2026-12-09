@@ -257,7 +257,7 @@ if __name__ == "__main__":
 
 
 class KeysStayOnTheMac(unittest.TestCase):
-    """K-1: the VM never holds an API key; it asks, and the Mac answers."""
+    """The VM never holds an API key; it asks, and the Mac answers."""
 
     def test_keys_in_the_vm_config_are_ignored(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(st.settings, "CONFIG_DIR", Path(tmp)):

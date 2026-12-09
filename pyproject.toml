@@ -1,6 +1,15 @@
-# Code-quality tooling only. SafeTorrent has no third-party runtime dependencies:
-# the app server runs on macOS's /usr/bin/python3 (3.9) and the VM agent on Ubuntu's 3.12.
-# Dev tools are pinned in requirements-dev.txt.
+# SafeTorrent has no third-party runtime dependencies: the app server runs on macOS's
+# /usr/bin/python3 (3.9) and the VM agent on Ubuntu's 3.12. It isn't installed with pip;
+# `./safetorrent setup` puts it in place. Dev tools are pinned in requirements-dev.txt.
+
+[project]
+name = "safetorrent"
+version = "1.0.0"
+description = "Download torrents inside an isolated Linux VM, scan them, and copy them to the Mac only if they come back clean."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = []
 
 [tool.ruff]
 target-version = "py39"
