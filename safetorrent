@@ -561,7 +561,9 @@ cmd_setup() {
 
   case "$(vm_status)" in
     "") bold "Creating the VM (first run downloads Ubuntu + virus definitions, ~5 min)…"
-        limactl disk list "$QDISK" >/dev/null 2>&1 || limactl disk create "$QDISK" --size 80GiB >/dev/null
+        # `limactl disk list NAME` exits 0 even when NAME doesn't exist, so match the JSON.
+        limactl disk list --json 2>/dev/null | grep -q "\"name\":\"$QDISK\"" \
+          || limactl disk create "$QDISK" --size 80GiB >/dev/null
         limactl create --name="$VM" --tty=false "$ROOT/vm/safetorrent.yaml"
         limactl start "$VM" ;;
     Stopped) limactl start "$VM" ;;
