@@ -111,13 +111,22 @@ vm_dir() { limactl list --format '{{.Dir}}' "$VM" 2>/dev/null; }
 
 clone_file() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
 
+# Lima 2.3 calls the VM's system disk "disk"; older versions called it "diffdisk".
+# The sealed copy is always diffdisk.sealed.
+sys_disk() {
+  if [[ -f "$1/disk" ]]; then echo "$1/disk"
+  elif [[ -f "$1/diffdisk" ]]; then echo "$1/diffdisk"
+  fi
+}
+
 seal_vm() {
-  local dir; dir=$(vm_dir)
-  [[ -n "$dir" && -f "$dir/diffdisk" ]] || die "can't find the VM's disk to seal"
+  local dir disk; dir=$(vm_dir)
+  [[ -n "$dir" ]] && disk=$(sys_disk "$dir")
+  [[ -n "${disk:-}" ]] || die "can't find the VM's disk to seal"
   echo "Sealing the VM's system disk…"
   limactl stop "$VM" >/dev/null 2>&1 || true
   rm -f "$dir/diffdisk.sealing"
-  clone_file "$dir/diffdisk" "$dir/diffdisk.sealing" || die "couldn't seal the VM's disk"
+  clone_file "$disk" "$dir/diffdisk.sealing" || die "couldn't seal the VM's disk"
   mv -f "$dir/diffdisk.sealing" "$dir/diffdisk.sealed"
   date +%s > "$dir/sealed-at"
   rm -f "$REVERT_FAILED"
@@ -132,8 +141,9 @@ vm_busy() {
 # Put the sealed system disk back. Fails closed: if it can't, REVERT_FAILED stops
 # every later download until a restore or a rebuild succeeds.
 revert_vm() {
-  local dir; dir=$(vm_dir)
-  if [[ -z "$dir" || ! -f "$dir/diffdisk.sealed" ]]; then
+  local dir disk; dir=$(vm_dir)
+  [[ -n "$dir" ]] && disk=$(sys_disk "$dir")
+  if [[ -z "$dir" || -z "${disk:-}" || ! -f "$dir/diffdisk.sealed" ]]; then
     mkdir -p "$CONF_DIR"; touch "$REVERT_FAILED"
     die "the VM has no sealed system disk to go back to. Run: safetorrent rebuild"
   fi
@@ -142,8 +152,8 @@ revert_vm() {
   limactl stop "$VM" >/dev/null 2>&1 || true
   [[ "$(vm_status)" == Stopped ]] || die "couldn't stop the VM to restore it; downloads stay blocked"
   rm -f "$dir/diffdisk.restoring"
-  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && mv -f "$dir/diffdisk.restoring" "$dir/diffdisk"; } \
-     || [[ "$(wc -c < "$dir/diffdisk")" != "$(wc -c < "$dir/diffdisk.sealed")" ]]; then
+  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && mv -f "$dir/diffdisk.restoring" "$disk"; } \
+     || [[ "$(wc -c < "$disk")" != "$(wc -c < "$dir/diffdisk.sealed")" ]]; then
     die "couldn't restore the VM's sealed disk; downloads stay blocked until it works (safetorrent reset) or the VM is rebuilt"
   fi
   limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after restoring it; downloads stay blocked"
