@@ -6,7 +6,7 @@ r"""The Mac's own check of a copy from the VM, before it's put in place.
 The VM's verdict is only as trustworthy as the VM: if something in a download took
 over the VM, it could report CLEAN for anything. This doesn't ask the VM anything.
 It runs the same file-name and file-type rules again, using this Mac's copy of the
-rules (vm/st-guest.py, never the VM's), and checks every Mac app, installer and
+rules (vm/stguest, never the VM's), and checks every Mac app, installer and
 program with macOS's own code-signing tools:
 
   - an app or installer must pass Gatekeeper's assessment (signed by a developer Apple
@@ -22,20 +22,14 @@ Runs on macOS's own Python 3.9.
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-st_spec = importlib.util.spec_from_file_location(
-    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py"
-)
-if not (st_spec and st_spec.loader):
-    raise ImportError("cannot load vm/st-guest.py")
-st = importlib.util.module_from_spec(st_spec)
-st_spec.loader.exec_module(st)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vm"))
+import stguest as st  # the VM agent's rules, from this repo (never the VM's copy)
 
 MACHO = tuple(m for m, desc in st.EXEC_MAGIC if "macOS" in desc)
 APP_BUNDLES = ("app",)

@@ -45,6 +45,8 @@ jobs:
       - name: mypy --strict
         run: mypy
       - name: pylint
-        run: pylint vm/st-guest.py gui/server.py host
+        run: pylint vm/st-guest.py vm/stguest gui/server.py gui/appserver host
+      - name: every Python file at 500 lines or fewer
+        run: pylint --disable=all --enable=too-many-lines tests e2e
       - name: shellcheck
         run: shellcheck safetorrent gui/launch.sh gui/make-app.sh

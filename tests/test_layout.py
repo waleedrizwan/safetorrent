@@ -30,10 +30,10 @@ class Base(unittest.TestCase):
         self.state = self.tmp / "var" / "safetorrent"
         self.quarantine.mkdir(parents=True)
         self.state.mkdir(parents=True)
-        mock.patch.object(st, "QUARANTINE", self.quarantine).start()
-        mock.patch.object(st, "STATE_DIR", self.state).start()
-        mock.patch.object(st, "TORRENT_HOME", self.state / "torrent").start()
-        self.run = mock.patch.object(st, "run", side_effect=ok).start()
+        mock.patch.object(st.settings, "QUARANTINE", self.quarantine).start()
+        mock.patch.object(st.settings, "STATE_DIR", self.state).start()
+        mock.patch.object(st.settings, "TORRENT_HOME", self.state / "torrent").start()
+        self.run = mock.patch.object(st.system, "run", side_effect=ok).start()
         self.chown = mock.patch.object(st.shutil, "chown").start()
 
     def commands(self):
@@ -274,9 +274,9 @@ class Download(Base):
 
         self.run.side_effect = run
         with (
-            mock.patch.object(st, "vpn_healthy", return_value=None),
+            mock.patch.object(st.network, "vpn_healthy", return_value=None),
             mock.patch.object(st.os, "killpg") as killpg,
-            mock.patch.object(st, "save_meta"),
+            mock.patch.object(st.store, "save_meta"),
         ):
             self.download(None, proc=proc, cfg=dict(st.DEFAULTS, USE_VPN="yes"))
         cmds = self.commands()
@@ -314,7 +314,7 @@ class StepSandbox(Base):
         aria2 = popen.call_args.args[0]
         fake = Fake7z({"a.zip": {"files": {"x.txt": b"x"}}})
         with (
-            mock.patch.object(st, "run", side_effect=fake),
+            mock.patch.object(st.system, "run", side_effect=fake),
             mock.patch.object(st.shutil, "which", return_value="/usr/bin/7z"),
             mock.patch.object(st.shutil, "disk_usage", return_value=Usage(0, 0, 10**12)),
         ):
@@ -324,9 +324,9 @@ class StepSandbox(Base):
         db.mkdir()
         (db / "daily.cld").write_text("x")
         with (
-            mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
-            mock.patch.object(st, "CLAMAV_DB", db),
-            mock.patch.object(st, "SCAN_LOCK", self.tmp / "lock"),
+            mock.patch.object(st.system, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+            mock.patch.object(st.settings, "CLAMAV_DB", db),
+            mock.patch.object(st.settings, "SCAN_LOCK", self.tmp / "lock"),
         ):
             st.clamav_scan(d)
         clam = next(c.args[0] for c in run.call_args_list if "clamscan" in c.args[0])

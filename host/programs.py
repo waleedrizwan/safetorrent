@@ -23,7 +23,6 @@ Nothing here opens or runs the files' code. Runs on macOS's own Python 3.9.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -33,13 +32,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-st_spec = importlib.util.spec_from_file_location(
-    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py"
-)
-if not (st_spec and st_spec.loader):
-    raise ImportError("cannot load vm/st-guest.py")
-st = importlib.util.module_from_spec(st_spec)
-st_spec.loader.exec_module(st)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vm"))
+import stguest as st  # the VM agent's rules, from this repo (never the VM's copy)
 
 PROGRAM_MAGIC = (*tuple(m for m, _desc in st.EXEC_MAGIC), b"#!", b"xar!")
 MACHO = tuple(m for m, desc in st.EXEC_MAGIC if "macOS" in desc)

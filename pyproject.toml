@@ -73,7 +73,8 @@ python_version = "3.9"
 strict = true
 warn_unreachable = true
 ignore_missing_imports = true   # pikepdf / yara are optional and only exist in the VM
-files = ["vm/st-guest.py", "gui/server.py", "host"]
+mypy_path = "vm:gui"
+files = ["vm/st-guest.py", "vm/stguest", "gui/server.py", "gui/appserver", "host"]
 
 [[tool.mypy.overrides]]
 # Only installed in the VM; treat them as untyped everywhere so results don't depend on the machine.
@@ -86,8 +87,12 @@ follow_untyped_imports = false
 # limits above; pylint adds its inference-based error and warning checks on top.
 py-version = "3.9"
 disable = ["C", "R", "import-error", "broad-exception-caught", "unspecified-encoding", "fixme"]
+enable = ["too-many-lines"]  # every Python file stays at 500 lines or fewer
 # unspecified-encoding: Python 3.7+ coerces the C locale to UTF-8, and both macOS and
 # Ubuntu default to it. broad-exception-caught: ruff's BLE001 covers it, with reasons inline.
+
+[tool.pylint.format]
+max-module-lines = 500
 
 [tool.pylint.variables]
 # Every cmd_* handler takes (args, cfg) so main() can dispatch them alike.

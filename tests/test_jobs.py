@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_rules import agent_step, st
+from test_rules import agent_step, patch_agent, st
 
 ID = "abcdef0123"
 
@@ -33,10 +33,10 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(st, "QUARANTINE", self.tmp).start()
-        self.units = mock.patch.object(st, "active_units", return_value=set()).start()
+        mock.patch.object(st.settings, "QUARANTINE", self.tmp).start()
+        self.units = mock.patch.object(st.pipeline, "active_units", return_value=set()).start()
         self.starts = {}  # pid -> start time of the "running" processes
-        mock.patch.object(st, "proc_start_time", side_effect=self.starts.get).start()
+        mock.patch.object(st.pipeline, "proc_start_time", side_effect=self.starts.get).start()
 
     def make(self, item_id=ID, **meta):
         d = self.tmp / item_id
@@ -91,16 +91,16 @@ class WorkerTracking(Base):
 
     def test_start_refuses_while_a_terminal_download_runs(self):
         self.terminal_download()
-        with mock.patch.object(st, "run") as run, self.assertRaisesRegex(st.StError, "already running"):
+        with mock.patch.object(st.system, "run") as run, self.assertRaisesRegex(st.StError, "already running"):
             st.cmd_start(argparse.Namespace(id=ID, force=False, scan_only=False, json=True), {})
         run.assert_not_called()  # no second aria2c
 
     def test_resume_and_rescan_refuse_too(self):
         self.terminal_download(status="scanning")
         with (
-            mock.patch.object(st, "enforce"),
-            mock.patch.object(st, "sync_inbox"),
-            mock.patch.object(st, "load_config", return_value={}),
+            mock.patch.object(st.readiness, "enforce"),
+            mock.patch.object(st.network, "sync_inbox"),
+            mock.patch.object(st.store, "load_config", return_value={}),
         ):
             for cmd in (st.cmd_resume, st.cmd_rescan):
                 with self.subTest(cmd.__name__), self.assertRaisesRegex(st.StError, "already running"):
@@ -115,7 +115,7 @@ class WorkerTracking(Base):
             st.save_meta(self.tmp / ID, dict(meta, status="incomplete", error="Stopped."))
 
         with (
-            mock.patch.object(st, "run"),
+            mock.patch.object(st.system, "run"),
             mock.patch.object(st.os, "kill", side_effect=killed) as kill,
             mock.patch.object(st.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()),
@@ -212,10 +212,10 @@ class ReleaseState(Base):
             source="src.magnet", category=None, sha256=None, yes=True, force=False, no_auto_release=True
         )
         with (
-            mock.patch.object(st, "enforce", return_value=health),
-            mock.patch.object(st, "inbox", return_value=self.tmp),
-            mock.patch.object(st, "precheck", return_value=({"id": ID, "status": "scanned"}, {}, True)) as pre,
-            mock.patch.object(st, "print_report"),
+            mock.patch.object(st.readiness, "enforce", return_value=health),
+            mock.patch.object(st.store, "inbox", return_value=self.tmp),
+            mock.patch.object(st.pipeline, "precheck", return_value=({"id": ID, "status": "scanned"}, {}, True)) as pre,
+            mock.patch.object(st.pipeline, "print_report"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             st.cmd_get(args, {})
@@ -223,8 +223,7 @@ class ReleaseState(Base):
 
     def scan(self, **meta):
         d = self.make(status="downloaded", category="media", **meta)
-        quiet = mock.patch.multiple(
-            st,
+        quiet = patch_agent(
             run=mock.DEFAULT,
             ensure_firewall=mock.DEFAULT,
             walk_files=mock.Mock(return_value=[]),
@@ -241,8 +240,7 @@ class ReleaseState(Base):
         note = st.finding(st.WARN, "Show/ep1.mkv", "couldn't be rebuilt")
         for _ in range(2):  # the scan, then a rescan
             disarm = mock.Mock(return_value=[note])
-            with mock.patch.multiple(
-                st,
+            with patch_agent(
                 run=mock.DEFAULT,
                 ensure_firewall=mock.DEFAULT,
                 walk_files=mock.Mock(return_value=[]),
@@ -261,8 +259,7 @@ class ReleaseState(Base):
         """7z runs as the torrent user, so what it unpacked must be taken away from it before ClamAV reads it."""
         d = self.make(status="downloaded", category="media")
         calls = []
-        with mock.patch.multiple(
-            st,
+        with patch_agent(
             run=mock.Mock(side_effect=lambda cmd, **kw: calls.append(cmd)),
             ensure_firewall=mock.DEFAULT,
             walk_files=mock.Mock(return_value=[]),
@@ -280,8 +277,7 @@ class ReleaseState(Base):
         """rescan and --scan-only skip prepare(), and the rules are gone after a VM reboot."""
         d = self.make(status="downloaded", category="media")
         calls = []
-        with mock.patch.multiple(
-            st,
+        with patch_agent(
             run=mock.DEFAULT,
             walk_files=mock.Mock(return_value=[]),
             ensure_firewall=mock.Mock(side_effect=lambda vpn: calls.append(("firewall", vpn))),
@@ -295,8 +291,7 @@ class ReleaseState(Base):
     def test_archive_7z_flagged_is_not_reported_again_by_clamav(self):
         d = self.make(status="downloaded", category="media")
         locked = st.finding(st.DANGER, "a.zip", "password-protected archive", encrypted=True)
-        with mock.patch.multiple(
-            st,
+        with patch_agent(
             run=mock.DEFAULT,
             ensure_firewall=mock.DEFAULT,
             walk_files=mock.Mock(return_value=[]),
@@ -316,7 +311,7 @@ class ReleaseState(Base):
 class StepUnits(unittest.TestCase):
     def test_step_units_are_not_items(self):
         out = "st-abcdef0123.service loaded active running x\nst-step-7z-abcdef0123-1a2b3c4d.service loaded active running y\n"
-        with mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):
+        with mock.patch.object(st.system, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):
             self.assertEqual(st.active_units(), {"abcdef0123"})
 
     def test_interrupted_step_stops_its_unit(self):
@@ -329,7 +324,7 @@ class StepUnits(unittest.TestCase):
                 raise KeyboardInterrupt
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch.object(st, "run", side_effect=run), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(st.system, "run", side_effect=run), self.assertRaises(KeyboardInterrupt):
             st.run_step(["7z", "x", "a.zip"], "st-step-7z-abcdef0123-00000000")
         self.assertEqual(calls[-1], ["systemctl", "stop", "st-step-7z-abcdef0123-00000000"])
 
@@ -338,8 +333,8 @@ class StepUnits(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         calls = []
         with (
-            mock.patch.object(st, "QUARANTINE", d),
-            mock.patch.object(st, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+            mock.patch.object(st.settings, "QUARANTINE", d),
+            mock.patch.object(st.system, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             (d / ID).mkdir()
@@ -357,8 +352,7 @@ class SpecialFiles(Base):
         (d / "files" / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         (d / "files" / "Show" / "link").symlink_to("/etc/passwd")
         (d / "files" / "Show" / "dirlink").symlink_to("/etc")
-        with mock.patch.multiple(
-            st,
+        with patch_agent(
             run=mock.Mock(side_effect=lambda cmd, **kw: agent_step(cmd) or mock.MagicMock()),
             ensure_firewall=mock.DEFAULT,
             extract_archives=mock.Mock(return_value=[]),
@@ -387,8 +381,7 @@ class Manifest(Base):
         (d / "files" / "Show").mkdir(parents=True)
         (d / "files" / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         (d / "files" / "Show" / "notes.txt").write_bytes(b"hello")
-        with mock.patch.multiple(
-            st,
+        with patch_agent(
             run=mock.DEFAULT,
             ensure_firewall=mock.DEFAULT,
             extract_archives=mock.Mock(return_value=[]),
@@ -452,11 +445,11 @@ class Update(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
-            mock.patch.object(st, "run", side_effect=run),
-            mock.patch.object(st, "cmd_health", return_value=0),
-            mock.patch.object(st, "prepare", return_value=None) as prepare,
-            mock.patch.object(st, "update_yara_rules", return_value=None) as yara_update,
-            mock.patch.object(st, "update_extra_signatures", return_value=None),
+            mock.patch.object(st.system, "run", side_effect=run),
+            mock.patch.object(st.commands, "cmd_health", return_value=0),
+            mock.patch.object(st.network, "prepare", return_value=None) as prepare,
+            mock.patch.object(st.yara_rules, "update_yara_rules", return_value=None) as yara_update,
+            mock.patch.object(st.clamav, "update_extra_signatures", return_value=None),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             st.cmd_update(argparse.Namespace(json=False), {})
@@ -473,16 +466,16 @@ class Update(unittest.TestCase):
     def test_missing_tools_block_downloads_until_update(self):
         with (
             mock.patch.object(st.shutil, "which", return_value=None),
-            mock.patch.object(st, "python_module_ok", return_value=True),
+            mock.patch.object(st.fetching, "python_module_ok", return_value=True),
         ):
             state, *_rest, fix = st.tools_check()
         self.assertEqual((state, fix), ("block", "update"))
         with (
             mock.patch.object(st.shutil, "which", return_value="/usr/bin/ffmpeg"),
-            mock.patch.object(st, "python_module_ok", side_effect=lambda m: m != "yara"),
+            mock.patch.object(st.fetching, "python_module_ok", side_effect=lambda m: m != "yara"),
         ):
             self.assertEqual(st.missing_packages(), ["python3-yara"])
-            with mock.patch.object(st, "python_module_ok", return_value=True):
+            with mock.patch.object(st.fetching, "python_module_ok", return_value=True):
                 self.assertEqual(st.tools_check()[0], "ok")
 
 

@@ -1,16 +1,45 @@
 """Unit tests for the guest agent's parsing and rules (run on any machine)."""
 
+import contextlib
 import hashlib
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-spec = importlib.util.spec_from_file_location("st", Path(__file__).parent.parent / "vm" / "st-guest.py")
-st = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(st)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vm"))
+import stguest as st
 
 MB = 1024**2
+
+
+class patch_agent:  # noqa: N801 - used like mock.patch.multiple
+    """Like mock.patch.multiple(st, ...), but patches each name in the agent module that
+    defines it, since the agent's modules look names up there."""
+
+    def __init__(self, **names):
+        self.names = names
+        self.stack = None
+
+    def start(self):
+        self.stack = contextlib.ExitStack()
+        mocks = {}
+        for name, new in self.names.items():
+            module = next(getattr(st, m) for m in st.MODULES if name in vars(getattr(st, m)))
+            patched = self.stack.enter_context(mock.patch.object(module, name, new))
+            if new is mock.DEFAULT:
+                mocks[name] = patched
+        return mocks
+
+    def stop(self):
+        self.stack.close()
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
 
 
 def agent_step(cmd):

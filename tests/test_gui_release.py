@@ -38,10 +38,10 @@ class AutoRelease(ServerBase):
         State = self.srv.State
         State.auto_released = set()
         State.items = []
-        mock.patch.object(self.srv, "vm_status", return_value="Running").start()
-        self.release = mock.patch.object(self.srv, "release").start()
+        mock.patch.object(self.srv.vmlink, "vm_status", return_value="Running").start()
+        self.release = mock.patch.object(self.srv.workers, "release").start()
         self.wake = mock.patch.object(State, "wake").start()
-        self.hold_patch = mock.patch.object(self.srv, "hold_over", return_value=True)
+        self.hold_patch = mock.patch.object(self.srv.workers, "hold_over", return_value=True)
         self.hold = self.hold_patch.start()
 
     def tick(self, items=None, n=1):
@@ -71,7 +71,7 @@ class AutoRelease(ServerBase):
     def test_mac_makes_the_lookups_once_then_releases(self):
         State = self.srv.State
         State.looked_up = set()
-        with mock.patch.object(self.srv, "cli", return_value="") as cli:
+        with mock.patch.object(self.srv.vmlink, "cli", return_value="") as cli:
             self.tick([item(lookups="pending")], n=3)
         cli.assert_called_once_with("lookups", ID)
         self.assertEqual(self.released(), [])  # not until the lookups are in
@@ -132,7 +132,10 @@ class AutoRelease(ServerBase):
 
     def test_release_command_flags(self):
         mock.patch.stopall()  # the real release(), with the CLI mocked
-        with mock.patch.object(self.srv, "cli", return_value="") as cli, mock.patch.object(self.srv, "refresh_items"):
+        with (
+            mock.patch.object(self.srv.vmlink, "cli", return_value="") as cli,
+            mock.patch.object(self.srv.workers, "refresh_items"),
+        ):
             self.srv.release(ID, force=True, again=True)
         cli.assert_called_once_with("release", ID, "--force", "--again")
 
