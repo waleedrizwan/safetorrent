@@ -7,6 +7,7 @@ Keys come from the environment (VT_API_KEY, ANTHROPIC_API_KEY), never from argv.
 The VM is untrusted, so what it asks for is checked: only well-formed hashes, a capped
 number of them, and only a request of the expected shape to the one model.
 """
+
 from __future__ import annotations
 
 import json
@@ -16,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from typing import Any, Callable
 
 VT_URL = "https://www.virustotal.com/api/v3/files/"
 VT_MAX = 50
@@ -27,15 +29,18 @@ AI_KEYS = {"model", "max_tokens", "output_config", "fallbacks", "system", "messa
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def vt_lookup(sha: str, key: str) -> list:
-    req = urllib.request.Request(VT_URL + sha, headers={"x-apikey": key})
+def vt_lookup(sha: str, key: str) -> list[Any]:
+    """Return the VirusTotal verdict for one SHA-256 as a JSON-ready list."""
+    req = urllib.request.Request(VT_URL + sha, headers={"x-apikey": key})  # noqa: S310 - fixed https:// URL
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 - fixed https:// URL
             attrs = json.load(r)["data"]["attributes"]
             stats = attrs["last_analysis_stats"]
-            dates = {k: attrs[f] for k, f in (("first_seen", "first_submission_date"),
-                                               ("last_analysis", "last_analysis_date"))
-                     if isinstance(attrs.get(f), int)}
+            dates = {
+                k: attrs[f]
+                for k, f in (("first_seen", "first_submission_date"), ("last_analysis", "last_analysis_date"))
+                if isinstance(attrs.get(f), int)
+            }
             # A file VT has only just received can come back without results yet.
             return ["found", stats, dates] if isinstance(stats, dict) else ["error", None, {}]
     except urllib.error.HTTPError as e:
@@ -44,19 +49,26 @@ def vt_lookup(sha: str, key: str) -> list:
         return ["error", None, {}]
 
 
-def vt(req, key: str, sleep=time.sleep) -> dict:
-    if not key:
-        return {"nokey": True, "results": {}}
+def wanted_shas(req: object) -> list[str]:
+    """Return the distinct SHA-256s the VM asked about, in order; raises on anything else."""
     wanted = req.get("vt") if isinstance(req, dict) else None
     if not isinstance(wanted, list):
         raise ValueError("the VM sent a malformed lookup request")
-    shas = []
+    shas: list[str] = []
     for sha in wanted:
         if not (isinstance(sha, str) and SHA256.fullmatch(sha)):
             raise ValueError("the VM asked to look up something that isn't a SHA-256")
         if sha not in shas:
             shas.append(sha)
-    results: dict[str, list] = {}
+    return shas
+
+
+def vt(req: object, key: str, sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """Look up each SHA-256 the VM asked about on VirusTotal, pacing requests for the free tier."""
+    if not key:
+        return {"nokey": True, "results": {}}
+    shas = wanted_shas(req)
+    results: dict[str, list[Any]] = {}
     for n, sha in enumerate(shas[:VT_MAX]):
         if n:
             sleep(15.5)  # free API tier: 4 lookups per minute
@@ -74,15 +86,20 @@ def vt(req, key: str, sleep=time.sleep) -> dict:
     return {"nokey": False, "results": results}
 
 
-def ai_body(req) -> bytes:
+def ai_body(req: object) -> bytes:
     """The request to send, if it is the shape the VM agent builds; raises otherwise."""
     if not isinstance(req, dict) or set(req) - AI_KEYS or req.get("model") != AI_MODEL:
         raise ValueError("the VM sent an unexpected AI review request")
     if not isinstance(req.get("max_tokens"), int) or not 0 < req["max_tokens"] <= AI_MAX_TOKENS:
         raise ValueError("the VM sent an unexpected AI review request")
     msgs = req.get("messages")
-    if not (isinstance(msgs, list) and len(msgs) == 1 and isinstance(msgs[0], dict)
-            and msgs[0].get("role") == "user" and isinstance(msgs[0].get("content"), str)):
+    if not (
+        isinstance(msgs, list)
+        and len(msgs) == 1
+        and isinstance(msgs[0], dict)
+        and msgs[0].get("role") == "user"
+        and isinstance(msgs[0].get("content"), str)
+    ):
         raise ValueError("the VM sent an unexpected AI review request")
     body = json.dumps(req).encode()
     if len(body) > AI_MAX_BYTES:
@@ -90,18 +107,26 @@ def ai_body(req) -> bytes:
     return body
 
 
-def ai(req, key: str) -> dict:
+def ai(req: object, key: str) -> dict[str, Any]:
+    """Forward the VM's AI review request to the Anthropic API and return its reply."""
     if not key:
         return {"st_error": "no ANTHROPIC_API_KEY in the Mac's ~/.config/safetorrent/config"}
     try:
         body = ai_body(req)
     except ValueError as e:
         return {"st_error": str(e)}
-    http = urllib.request.Request(AI_URL, data=body, headers={
-        "content-type": "application/json", "x-api-key": key,
-        "anthropic-version": "2026-10-21", "anthropic-beta": "server-side-fallback-2026-07-01"})
+    http = urllib.request.Request(
+        AI_URL,
+        data=body,
+        headers={
+            "content-type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": "2026-10-21",
+            "anthropic-beta": "server-side-fallback-2026-07-01",
+        },
+    )
     try:
-        with urllib.request.urlopen(http, timeout=300) as r:
+        with urllib.request.urlopen(http, timeout=300) as r:  # noqa: S310 - fixed https:// URL
             reply = json.load(r)
     except urllib.error.HTTPError as e:
         return {"st_error": f"the API answered {e.code}"}
@@ -111,6 +136,7 @@ def ai(req, key: str) -> dict:
 
 
 def main(argv: list[str]) -> int:
+    """Read one request on stdin, run the vt or ai lookup and print the JSON reply."""
     if len(argv) != 2 or argv[1] not in ("vt", "ai"):
         print("usage: lookups.py vt|ai < request.json", file=sys.stderr)
         return 2

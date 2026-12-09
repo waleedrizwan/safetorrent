@@ -1,6 +1,7 @@
 """Tests for the GUI server: access control, input validation, secret handling,
 and (with Google Chrome installed) that hostile torrent names can't run code
 in the page. Uses a throwaway HOME; the VM and CLI are mocked out."""
+
 import http.client
 import importlib.util
 import json
@@ -97,7 +98,7 @@ class AccessControl(ServerBase):
 
     def test_other_host_names_refused(self):
         """Blocks DNS-rebinding: a hostile site pointing its own name at 127.0.0.1."""
-        for host in ("evil.example:%d" % self.port, "127.0.0.1", "localhost.evil.com:%d" % self.port):
+        for host in (f"evil.example:{self.port}", "127.0.0.1", f"localhost.evil.com:{self.port}"):
             self.assertEqual(self.request("GET", "/api/state", host=host)[0], 403, host)
             self.assertEqual(self.request("GET", "/", host=host, token=False)[0], 403, host)
         self.assertEqual(self.request("GET", "/api/state", host=f"localhost:{self.port}")[0], 200)
@@ -109,8 +110,9 @@ class AccessControl(ServerBase):
         self.assertIn("frame-ancestors 'none'", res.getheader("Content-Security-Policy"))
 
     def test_rejects_non_json_and_oversized_bodies(self):
-        self.assertEqual(self.request("POST", "/api/settings", raw=b"a=b",
-                                      ctype="application/x-www-form-urlencoded")[0], 415)
+        self.assertEqual(
+            self.request("POST", "/api/settings", raw=b"a=b", ctype="application/x-www-form-urlencoded")[0], 415
+        )
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.putrequest("POST", "/api/add", skip_host=True)
         conn.putheader("Host", f"127.0.0.1:{self.port}")
@@ -127,8 +129,8 @@ class AccessControl(ServerBase):
 
     def test_malformed_requests_are_400_not_500(self):
         cases = [
-            ("POST", "/api/add", b"[1, 2]"),                       # JSON, but not an object
-            ("POST", "/api/add", b'{"magnet": 5}'),                # wrong type
+            ("POST", "/api/add", b"[1, 2]"),  # JSON, but not an object
+            ("POST", "/api/add", b'{"magnet": 5}'),  # wrong type
             ("POST", "/api/add", b'{"torrent_b64": ["x"]}'),
             ("POST", "/api/settings", b'{"download_dir": 7}'),
             ("POST", "/api/vpn/import", b'{"conf_text": {"a": 1}}'),
@@ -185,8 +187,9 @@ class LaunchCodes(ServerBase):
 
     def test_session_still_checks_the_host(self):
         code = self.request("POST", "/api/launch-code", {})[1]["code"]
-        self.assertEqual(self.request("POST", "/api/session", {"code": code}, token=False,
-                                      host=f"evil.example:{self.port}")[0], 403)
+        self.assertEqual(
+            self.request("POST", "/api/session", {"code": code}, token=False, host=f"evil.example:{self.port}")[0], 403
+        )
 
     def test_launcher_never_passes_the_token_as_an_argument(self):
         script = (ROOT / "gui" / "launch.sh").read_text()
@@ -217,7 +220,7 @@ class Settings(ServerBase):
             ({"seed_minutes": -1}, "between 0"),
             ({"seed_minutes": "abc"}, "whole number"),
             ({"download_dir": "~/x\nUSE_VPN=no"}, "folder"),
-            ({"download_dir": "~/x\rUSE_VPN=no"}, "folder"),          # splitlines() breaks on these too
+            ({"download_dir": "~/x\rUSE_VPN=no"}, "folder"),  # splitlines() breaks on these too
             ({"download_dir": "~/x USE_VPN=no"}, "folder"),
             ({"download_dir": "~/x\x1cUSE_VPN=no"}, "folder"),
             ({"download_dir": "~/x\tY"}, "folder"),
@@ -233,7 +236,7 @@ class Settings(ServerBase):
     def test_saves_keeps_comments_and_is_private(self):
         self.conf().parent.mkdir(parents=True, exist_ok=True)
         self.conf().write_text("# my note\nVT_API_KEY=\nSEED_MINUTES=0\n")
-        status, data, _ = self.request("POST", "/api/settings", {"vt_key": GOOD_KEY, "seed_minutes": 5})
+        status, _data, _ = self.request("POST", "/api/settings", {"vt_key": GOOD_KEY, "seed_minutes": 5})
         self.assertEqual(status, 200)
         text = self.conf().read_text()
         self.assertIn("# my note", text)
@@ -244,7 +247,7 @@ class Settings(ServerBase):
 
     def test_api_key_never_sent_back(self):
         self.request("POST", "/api/settings", {"vt_key": GOOD_KEY})
-        status, data, _ = self.request("GET", "/api/state")
+        _status, data, _ = self.request("GET", "/api/state")
         self.assertNotIn(GOOD_KEY, json.dumps(data))
         self.assertEqual(data["settings"]["vt_key_hint"], "…" + GOOD_KEY[-4:])
 
@@ -297,7 +300,7 @@ class VpnImport(ServerBase):
     def test_rejects_non_wireguard(self):
         oversized = "[Interface]\nPrivateKey = a\n[Peer]\nEndpoint = 1.2.3.4:1\n# " + "x" * 30000
         for text in ("hello", "[Interface]\nPrivateKey = x\n", oversized):
-            status, data, _ = self.request("POST", "/api/vpn/import", {"conf_text": text})
+            status, _data, _ = self.request("POST", "/api/vpn/import", {"conf_text": text})
             self.assertEqual(status, 400)
         self.cli.assert_not_called()
 
@@ -310,8 +313,11 @@ class VpnImport(ServerBase):
             seen["path"] = path
             seen["args"] = args
             return ""
+
         self.cli.side_effect = fake_cli
-        conf = "[Interface]\nPrivateKey = abc\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = def\nEndpoint = 1.2.3.4:51820\n"
+        conf = (
+            "[Interface]\nPrivateKey = abc\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = def\nEndpoint = 1.2.3.4:51820\n"
+        )
         status, _, _ = self.request("POST", "/api/vpn/import", {"conf_text": conf})
         self.assertEqual(status, 200)
         self.assertEqual(seen["args"][0], "vpn-import")
@@ -384,8 +390,16 @@ class AddTorrent(ServerBase):
 
     def test_options_passed_through(self):
         self.guest.return_value = dict(self.META_OK, precheck={"verdict": "WARNING", "findings": []})
-        self.request("POST", "/api/add", {"magnet": "magnet:?xt=urn:btih:" + "b" * 40, "category": "media",
-                                           "sha256": "c" * 64, "auto_release": False})
+        self.request(
+            "POST",
+            "/api/add",
+            {
+                "magnet": "magnet:?xt=urn:btih:" + "b" * 40,
+                "category": "media",
+                "sha256": "c" * 64,
+                "auto_release": False,
+            },
+        )
         args = self.guest.call_args_list[0][0]
         self.assertEqual(args[0], "add")
         self.assertIn("--no-auto-release", args)
@@ -393,27 +407,48 @@ class AddTorrent(ServerBase):
         self.assertEqual(args[args.index("--sha256") + 1], "c" * 64)
 
 
-XSS = '<img src=x onerror="document.title=\'PWNED\'">'
+XSS = "<img src=x onerror=\"document.title='PWNED'\">"
 XSS2 = '<script>document.title="PWNED"</script>'
 
 
 def hostile_state():
     finding = {"level": 2, "path": XSS + "/codec.exe", "msg": XSS2}
     item = {
-        "id": "abcdef0123", "name": "Movie " + XSS, "total": XSS, "file_count": XSS, "category": "media",
-        "status": "scanned", "phase": XSS, "error": XSS2, "auto_release": False, "released_to": XSS,
+        "id": "abcdef0123",
+        "name": "Movie " + XSS,
+        "total": XSS,
+        "file_count": XSS,
+        "category": "media",
+        "status": "scanned",
+        "phase": XSS,
+        "error": XSS2,
+        "auto_release": False,
+        "released_to": XSS,
         "files": [{"path": XSS, "size": XSS}],
         "precheck": {"verdict": "OK", "findings": [finding]},
         "scan": {"verdict": "WARNING", "findings": [finding]},
     }
     stopped = dict(item, id='abcdef0124"><img src="x', status="vpn-failed", scan=None, name=XSS2)
     return {
-        "vm": "Running", "free": 10**10, "items_error": None, "busy": {}, "errors": {"abcdef0123": XSS},
-        "health": {"blocked": True, "checks": [
-            {"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"}]},
-        "health_error": None, "items": [item, stopped],
-        "settings": {"vt_key_set": True, "vt_key_hint": XSS, "use_vpn": True, "vpn_config_present": True,
-                     "download_dir": XSS, "seed_minutes": "0"},
+        "vm": "Running",
+        "free": 10**10,
+        "items_error": None,
+        "busy": {},
+        "errors": {"abcdef0123": XSS},
+        "health": {
+            "blocked": True,
+            "checks": [{"id": "vpn", "state": "block", "title": XSS, "detail": XSS2, "fix": "import_vpn"}],
+        },
+        "health_error": None,
+        "items": [item, stopped],
+        "settings": {
+            "vt_key_set": True,
+            "vt_key_hint": XSS,
+            "use_vpn": True,
+            "vpn_config_present": True,
+            "download_dir": XSS,
+            "seed_minutes": "0",
+        },
     }
 
 
@@ -424,8 +459,10 @@ class VmAge(ServerBase):
         (lima / "lima.yaml").write_text("x")
         born = os.stat(lima / "lima.yaml").st_birthtime
         listing = subprocess.CompletedProcess([], 0, str(lima) + "\n", "")
-        with mock.patch.object(self.srv.subprocess, "run", return_value=listing), \
-             mock.patch.object(self.srv.time, "time", return_value=born + days_old * 86400 + 60):
+        with (
+            mock.patch.object(self.srv.subprocess, "run", return_value=listing),
+            mock.patch.object(self.srv.time, "time", return_value=born + days_old * 86400 + 60),
+        ):
             return self.srv.vm_age_check()
 
     def test_fresh_vm(self):
@@ -444,6 +481,7 @@ class VmAge(ServerBase):
 
 class UntrustedItems(ServerBase):
     """Everything in an item comes from the VM, which a compromised download could control."""
+
     ID = "abcdef0123"
 
     def downloads(self) -> Path:
@@ -454,15 +492,24 @@ class UntrustedItems(ServerBase):
     def reveal(self, released_to):
         self.srv.State.items = [{"id": self.ID, "status": "released", "released_to": released_to}]
         # Patched rather than read from HOME: setUp's stopall also undoes the class's HOME patch.
-        with mock.patch.object(self.srv.subprocess, "run") as run, \
-                mock.patch.object(self.srv, "download_dir", return_value=self.downloads()):
+        with (
+            mock.patch.object(self.srv.subprocess, "run") as run,
+            mock.patch.object(self.srv, "download_dir", return_value=self.downloads()),
+        ):
             status = self.request("POST", f"/api/items/{self.ID}/reveal", {})[0]
         return status, [c.args[0] for c in run.call_args_list]
 
     def test_reveal_refuses_paths_outside_downloads(self):
         self.downloads()
-        for target in ("/etc", "-a/Applications/Calculator.app", "/System/Applications/Utilities/Terminal.app",
-                       str(self.downloads() / ".." / ".."), str(self.downloads()), 5, None):
+        for target in (
+            "/etc",
+            "-a/Applications/Calculator.app",
+            "/System/Applications/Utilities/Terminal.app",
+            str(self.downloads() / ".." / ".."),
+            str(self.downloads()),
+            5,
+            None,
+        ):
             with self.subTest(target=target):
                 status, calls = self.reveal(target)
                 self.assertEqual(status, 400)
@@ -482,11 +529,22 @@ class UntrustedItems(ServerBase):
 
     def test_bad_items_from_the_vm_are_dropped_or_coerced(self):
         self.refresh.stop()
-        self.guest.return_value = {"free": "lots", "items": [
-            {"id": "../x", "status": "scanned"}, "not a dict",
-            {"id": self.ID, "status": "pwned", "total": "<b>x</b>", "file_count": -3,
-             "files": [{"path": "a", "size": "<i>"}], "precheck": {"verdict": "<b>"},
-             "scan": {"verdict": "CLEAN<b>", "findings": [{"level": "9", "path": 1, "msg": None}]}}]}
+        self.guest.return_value = {
+            "free": "lots",
+            "items": [
+                {"id": "../x", "status": "scanned"},
+                "not a dict",
+                {
+                    "id": self.ID,
+                    "status": "pwned",
+                    "total": "<b>x</b>",
+                    "file_count": -3,
+                    "files": [{"path": "a", "size": "<i>"}],
+                    "precheck": {"verdict": "<b>"},
+                    "scan": {"verdict": "CLEAN<b>", "findings": [{"level": "9", "path": 1, "msg": None}]},
+                },
+            ],
+        }
         self.srv.refresh_items()
         items = self.srv.State.items
         self.assertEqual([m["id"] for m in items], [self.ID])
@@ -499,16 +557,27 @@ class UntrustedItems(ServerBase):
 
     def test_release_verdict_is_checked_too(self):
         base = {"id": self.ID, "status": "scanned"}
-        self.assertEqual(self.srv.sanitize_item(dict(base, release_verdict="UNSCANNED"))["release_verdict"], "UNSCANNED")
-        self.assertEqual(self.srv.sanitize_item(dict(base, release_verdict="UNVOUCHED"))["release_verdict"], "UNVOUCHED")
+        self.assertEqual(
+            self.srv.sanitize_item(dict(base, release_verdict="UNSCANNED"))["release_verdict"], "UNSCANNED"
+        )
+        self.assertEqual(
+            self.srv.sanitize_item(dict(base, release_verdict="UNVOUCHED"))["release_verdict"], "UNVOUCHED"
+        )
         self.assertEqual(self.srv.sanitize_item(dict(base, release_verdict="<b>"))["release_verdict"], "SUSPICIOUS")
         self.assertNotIn("release_verdict", self.srv.sanitize_item(base))
 
     def test_ordinary_items_pass_through(self):
-        item = {"id": self.ID, "name": "Show", "status": "scanned", "total": 1000, "file_count": 2,
-                "files": [{"path": "Show/a.mkv", "size": 900}], "auto_release": True,
-                "precheck": {"verdict": "OK", "findings": []},
-                "scan": {"verdict": "CLEAN", "findings": [{"level": 0, "path": "", "msg": "fine"}], "at": "now"}}
+        item = {
+            "id": self.ID,
+            "name": "Show",
+            "status": "scanned",
+            "total": 1000,
+            "file_count": 2,
+            "files": [{"path": "Show/a.mkv", "size": 900}],
+            "auto_release": True,
+            "precheck": {"verdict": "OK", "findings": []},
+            "scan": {"verdict": "CLEAN", "findings": [{"level": 0, "path": "", "msg": "fine"}], "at": "now"},
+        }
         self.assertEqual(self.srv.sanitize_item(item), item)
 
 
@@ -525,10 +594,18 @@ class HostileNamesInBrowser(ServerBase):
 
     def test_item_the_macs_own_check_held_offers_only_copy_anyway(self):
         state = hostile_state()
-        item = dict(state["items"][0], name="Show", status="scanned", release_verdict="CLEAN",
-                    scan={"verdict": "CLEAN", "findings": []}, auto_release=True)
+        item = dict(
+            state["items"][0],
+            name="Show",
+            status="scanned",
+            release_verdict="CLEAN",
+            scan={"verdict": "CLEAN", "findings": []},
+            auto_release=True,
+        )
         state["items"] = [item]
-        state["errors"] = {item["id"]: "your Mac's own check held it back: Show/x.exe: a program; not copying anything."}
+        state["errors"] = {
+            item["id"]: "your Mac's own check held it back: Show/x.exe: a program; not copying anything."
+        }
         self.srv.ROUTES[("GET", "/api/state")] = lambda _body: state
         out = self.dump_dom()
         self.assertIn('data-act="force-release"', out)
@@ -545,8 +622,14 @@ class HostileNamesInBrowser(ServerBase):
 
     def test_failed_auto_copy_offers_a_retry(self):
         state = hostile_state()
-        item = dict(state["items"][0], name="Film", status="scanned", scan={"verdict": "CLEAN", "findings": []},
-                    release_verdict="CLEAN", auto_release=True)
+        item = dict(
+            state["items"][0],
+            name="Film",
+            status="scanned",
+            scan={"verdict": "CLEAN", "findings": []},
+            release_verdict="CLEAN",
+            auto_release=True,
+        )
         state["items"] = [item]
         state["errors"] = {item["id"]: "the drive SSD isn't connected"}
         self.srv.ROUTES[("GET", "/api/state")] = lambda _body: state
@@ -562,10 +645,23 @@ class HostileNamesInBrowser(ServerBase):
         env = dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
         try:
             out = subprocess.run(
-                [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-                 f"--user-data-dir={profile}", "--virtual-time-budget=6000", "--dump-dom",
-                 f"http://127.0.0.1:{self.port}/#c={code}"],
-                capture_output=True, text=True, timeout=90, env=env).stdout
+                [
+                    CHROME,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={profile}",
+                    "--virtual-time-budget=6000",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{self.port}/#c={code}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                env=env,
+                check=False,
+            ).stdout
         finally:
             shutil.rmtree(profile, ignore_errors=True)
         self.assertIn('class="item-name"', out, "page didn't render the downloads list")
@@ -580,15 +676,28 @@ class HostileNamesInBrowser(ServerBase):
         env = dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
         try:
             out = subprocess.run(
-                [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-                 f"--user-data-dir={profile}", "--virtual-time-budget=6000", "--dump-dom",
-                 f"http://127.0.0.1:{self.port}/#c={code}"],
-                capture_output=True, text=True, timeout=90, env=env).stdout
+                [
+                    CHROME,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={profile}",
+                    "--virtual-time-budget=6000",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{self.port}/#c={code}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                env=env,
+                check=False,
+            ).stdout
         finally:
             shutil.rmtree(profile, ignore_errors=True)
         self.assertIn('class="item-name"', out, "page didn't render the downloads list")
-        self.assertIn("Movie &lt;img src=x onerror=", out)        # shown as text
-        self.assertNotIn("<title>PWNED</title>", out)              # never ran
+        self.assertIn("Movie &lt;img src=x onerror=", out)  # shown as text
+        self.assertNotIn("<title>PWNED</title>", out)  # never ran
         self.assertNotIn('<img src="x"', out)
         self.assertNotIn("<script>document.title", out)
         self.assertNotIn(code, self.srv.LAUNCH_CODES)  # the page used it up

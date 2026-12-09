@@ -13,6 +13,7 @@ Pipeline for one torrent:
                  VirusTotal hash lookups.
   4. verdict   - CLEAN downloads are released to the Mac by the host script.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -39,9 +40,10 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NoReturn
+from typing import IO, Any, Callable, NoReturn
 
 # Root owns QUARANTINE, STATE_DIR and each download's folder (meta.json, logs).
 # The torrent user may write only its home and each download's files/ and
@@ -81,26 +83,100 @@ SECRET_LINE = re.compile(r"^\s*(?:export\s+)?(?:" + "|".join(SECRET_KEYS) + r")\
 
 # ---------------------------------------------------------------- file kinds
 
-VIDEO = set("mkv mp4 m4v avi mov wmv mpg mpeg ts m2ts webm flv 3gp vob".split())
-AUDIO = set("mp3 flac aac m4a ogg oga opus wav alac ape wma aiff dsf".split())
-IMAGE = set("jpg jpeg png gif bmp webp tif tiff heic".split())
-SIDECAR = set("srt ass ssa sub idx vtt sup nfo txt sfv md5 sha1 sha256 cue log m3u m3u8 xml json".split())
-DOCS = set("pdf epub mobi azw azw3 djvu cbz cbr fb2 docx xlsx pptx odt ods odp rtf md".split())
-MACRO_DOCS = set("docm dotm xlsm xltm xlam pptm potm ppsm doc xls ppt".split())
+VIDEO = {"mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "webm", "flv", "3gp", "vob"}
+AUDIO = {"mp3", "flac", "aac", "m4a", "ogg", "oga", "opus", "wav", "alac", "ape", "wma", "aiff", "dsf"}
+IMAGE = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic"}
+SIDECAR = {
+    "srt",
+    "ass",
+    "ssa",
+    "sub",
+    "idx",
+    "vtt",
+    "sup",
+    "nfo",
+    "txt",
+    "sfv",
+    "md5",
+    "sha1",
+    "sha256",
+    "cue",
+    "log",
+    "m3u",
+    "m3u8",
+    "xml",
+    "json",
+}
+DOCS = {
+    "pdf",
+    "epub",
+    "mobi",
+    "azw",
+    "azw3",
+    "djvu",
+    "cbz",
+    "cbr",
+    "fb2",
+    "docx",
+    "xlsx",
+    "pptx",
+    "odt",
+    "ods",
+    "odp",
+    "rtf",
+    "md",
+}
+MACRO_DOCS = {"docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppsm", "doc", "xls", "ppt"}
 # aar/yaa (Apple Archive), xip, cpio/cpgz and pax open with a double-click on a Mac.
-ARCHIVES = set("zip rar 7z tar gz tgz bz2 tbz2 xz txz zst lz lzma cab arj aar yaa xip cpio cpgz pax".split())
-DISK_IMAGES = set("iso img bin".split())
-UNPACKABLE_IMAGES = set("iso img dmg".split())  # 7z opens these, so their contents get scanned
+ARCHIVES = {
+    "zip",
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "tgz",
+    "bz2",
+    "tbz2",
+    "xz",
+    "txz",
+    "zst",
+    "lz",
+    "lzma",
+    "cab",
+    "arj",
+    "aar",
+    "yaa",
+    "xip",
+    "cpio",
+    "cpgz",
+    "pax",
+}
+DISK_IMAGES = {"iso", "img", "bin"}
+UNPACKABLE_IMAGES = {"iso", "img", "dmg"}  # 7z opens these, so their contents get scanned
 # .mobileconfig installs a configuration profile: a root certificate, a VPN, device management.
-ALWAYS_DANGER = set("lnk scr pif hta vbe jse wsf wsh cpl terminal settingcontent-ms appref-ms mobileconfig".split())
+ALWAYS_DANGER = {
+    "lnk",
+    "scr",
+    "pif",
+    "hta",
+    "vbe",
+    "jse",
+    "wsf",
+    "wsh",
+    "cpl",
+    "terminal",
+    "settingcontent-ms",
+    "appref-ms",
+    "mobileconfig",
+}
 EXEC = ALWAYS_DANGER | set(
     "exe msi msp msix appx dll sys com bat cmd ps1 psm1 vbs js reg jar msc chm gadget application "  # Windows
     "dmg pkg mpkg app command tool workflow scpt scptd applescript kext dylib bundle plugin prefpane "
     "saver osax xpc action fileloc shortcut framework appex qlgenerator mdimporter sparseimage sparsebundle "  # macOS
     "sh bash zsh run appimage deb rpm so py pl rb desktop apk".split()  # Linux/other
 )
-JUNK = set("url website webloc inetloc".split())
-WEB = set("html htm shtml xhtml mht mhtml svg".split())  # open in a browser, where they can run scripts
+JUNK = {"url", "website", "webloc", "inetloc"}
+WEB = {"html", "htm", "shtml", "xhtml", "mht", "mhtml", "svg"}  # open in a browser, where they can run scripts
 MEDIA_KINDS = {"video", "audio", "image"}
 
 QUALITY_RE = re.compile(r"(?i)(2160p|1080p|720p|\b4k\b|uhd|blu-?ray|bdrip|web-?dl|webrip|remux)")
@@ -112,11 +188,31 @@ SPLIT_PART_RE = re.compile(r"^(r\d\d|z\d\d|\d{3})$")
 
 # Folders a Mac treats as one thing: double-clicking runs or mounts them, and Finder hides
 # their contents. Everything inside one counts as that kind of file.
-BUNDLES = ("app", "framework", "bundle", "plugin", "kext", "prefpane", "saver", "xpc", "appex", "qlgenerator",
-           "mdimporter", "workflow", "scptd", "pkg", "mpkg", "sparsebundle")
+BUNDLES = (
+    "app",
+    "framework",
+    "bundle",
+    "plugin",
+    "kext",
+    "prefpane",
+    "saver",
+    "xpc",
+    "appex",
+    "qlgenerator",
+    "mdimporter",
+    "workflow",
+    "scptd",
+    "pkg",
+    "mpkg",
+    "sparsebundle",
+)
+
+
+Config = dict[str, str]  # ~/.config/safetorrent/config, merged over DEFAULTS
 
 
 def ext_of(path: str) -> str:
+    """Return a path's lowercased extension, treating bundle folders (Foo.app/...) as their extension."""
     parts = path.replace("\\", "/").split("/")
     for p in parts[:-1]:
         folder_ext = p.lower().rstrip(". ").rsplit(".", 1)[-1] if "." in p.lstrip(".") else ""
@@ -128,37 +224,34 @@ def ext_of(path: str) -> str:
     return name.rsplit(".", 1)[1].lower()
 
 
+# First match wins, so the order matters (EXEC overlaps some of the others).
+KIND_RULES: tuple[tuple[str, Callable[[str], object]], ...] = (
+    ("exec", lambda e: e in EXEC),
+    ("video", lambda e: e in VIDEO),
+    ("audio", lambda e: e in AUDIO),
+    ("image", lambda e: e in IMAGE),
+    ("sidecar", lambda e: e in SIDECAR),
+    ("macro", lambda e: e in MACRO_DOCS),
+    ("doc", lambda e: e in DOCS),
+    ("archive", lambda e: e in ARCHIVES or SPLIT_PART_RE.match(e)),
+    ("disk", lambda e: e in DISK_IMAGES),
+    ("junk", lambda e: e in JUNK),
+    ("web", lambda e: e in WEB),
+)
+
+
 def kind_of(ext: str) -> str:
-    if ext in EXEC:
-        return "exec"
-    if ext in VIDEO:
-        return "video"
-    if ext in AUDIO:
-        return "audio"
-    if ext in IMAGE:
-        return "image"
-    if ext in SIDECAR:
-        return "sidecar"
-    if ext in MACRO_DOCS:
-        return "macro"
-    if ext in DOCS:
-        return "doc"
-    if ext in ARCHIVES or SPLIT_PART_RE.match(ext):
-        return "archive"
-    if ext in DISK_IMAGES:
-        return "disk"
-    if ext in JUNK:
-        return "junk"
-    if ext in WEB:
-        return "web"
-    return "other"
+    """Return the kind of file an extension stands for: exec, video, audio, image, archive, ..."""
+    return next((kind for kind, matches in KIND_RULES if matches(ext)), "other")
 
 
 def looks_like_a_release(name: str) -> bool:
+    """Return True if a name has a quality tag or episode number, like a video release."""
     return bool(QUALITY_RE.search(name) or EPISODE_RE.search(name))
 
 
 def detect_category(files: list[tuple[str, int]], torrent_name: str = "") -> str:
+    """Guess the download's category from what most of its bytes are."""
     total = sum(s for _, s in files) or 1
     by_kind: dict[str, int] = {}
     for path, size in files:
@@ -188,60 +281,97 @@ def detect_category(files: list[tuple[str, int]], torrent_name: str = "") -> str
 # ---------------------------------------------------------------- name rules
 
 
-def finding(level: int, path: str, msg: str, **extra) -> dict:
+def finding(level: int, path: str, msg: str, **extra: object) -> dict[str, Any]:
+    """Build a finding: a severity level, the path it is about and a message."""
     return {"level": level, "path": path, "msg": msg, **extra}
 
 
-def check_names(files: list[tuple[str, int]], category: str, torrent_name: str = "",
-                inner: bool = False) -> list[dict]:
+def name_finding(path: str, category: str) -> tuple[dict[str, Any] | None, bool]:  # noqa: PLR0911 - one rule each
+    """Return the finding for one file's name, and whether it is a program to count instead."""
+    base = path.replace("\\", "/").rsplit("/", 1)[-1]
+    ext = ext_of(path)
+    kind = kind_of(ext)
+    dots = base.lower().rstrip(". ").split(".")
+    if BIDI_RE.search(path):
+        return finding(DANGER, path, "contains hidden right-to-left characters used to fake a file's extension"), False
+    if len(dots) >= 3 and dots[-1] in EXEC and kind_of(dots[-2]) not in ("exec", "other", "archive"):
+        msg = f"double extension: looks like .{dots[-2]} but is really a .{dots[-1]} program"
+        return finding(DANGER, path, msg), False
+    if ext in ALWAYS_DANGER:
+        return finding(DANGER, path, f".{ext} files are almost always malware in torrents"), False
+    if kind == "exec":
+        if category in ("media", "docs"):
+            msg = f"a program/script inside a {category} torrent is a classic malware trick"
+            return finding(DANGER, path, msg), False
+        if category == "iso":
+            return finding(WARN, path, "program file sitting outside the disk image"), False
+        return None, True
+    if kind == "macro":
+        level = DANGER if category == "media" else WARN
+        return finding(level, path, "Office format that can carry macros; open with macros disabled"), False
+    if category == "media" and kind in MEDIA_ODDITIES:
+        return finding(WARN, path, MEDIA_ODDITIES[kind]), False
+    if kind == "junk":
+        return finding(INFO, path, "web shortcut, usually an ad; ignore it"), False
+    return None, False
+
+
+# Kinds of file that are unusual (WARN) inside a media torrent.
+MEDIA_ODDITIES = {
+    "archive": "archive inside a media torrent (unusual); it will be extracted and scanned",
+    "disk": "disk image inside a media torrent (unusual)",
+    "web": "web page inside a media torrent; it can run scripts when opened",
+}
+
+
+def fake_video_findings(files: list[tuple[str, int]], torrent_name: str) -> list[dict[str, Any]]:
+    """Flag a media torrent whose largest video is far too small for the quality it claims."""
+    videos = [(p, s) for p, s in files if kind_of(ext_of(p)) == "video"]
+    if not videos:
+        return []
+    path, size = max(videos, key=lambda f: f[1])
+    if size < 50 * 1024**2 and QUALITY_RE.search(torrent_name + " " + path):
+        return [
+            finding(
+                WARN,
+                path,
+                f"largest video is only {human(size)}, far too small for its claimed quality; likely a fake",
+            )
+        ]
+    return []
+
+
+def check_names(
+    files: list[tuple[str, int]], category: str, torrent_name: str = "", inner: bool = False
+) -> list[dict[str, Any]]:
     """Rules that only need file names and sizes (usable before downloading)."""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     programs: list[str] = []
     for path, _size in files:
-        base = path.replace("\\", "/").rsplit("/", 1)[-1]
-        ext = ext_of(path)
-        kind = kind_of(ext)
-        dots = base.lower().rstrip(". ").split(".")
-        if BIDI_RE.search(path):
-            out.append(finding(DANGER, path, "contains hidden right-to-left characters used to fake a file's extension"))
-        elif len(dots) >= 3 and dots[-1] in EXEC and kind_of(dots[-2]) not in ("exec", "other", "archive"):
-            out.append(finding(DANGER, path, f"double extension: looks like .{dots[-2]} but is really a .{dots[-1]} program"))
-        elif ext in ALWAYS_DANGER:
-            out.append(finding(DANGER, path, f".{ext} files are almost always malware in torrents"))
-        elif kind == "exec":
-            if category in ("media", "docs"):
-                out.append(finding(DANGER, path, f"a program/script inside a {category} torrent is a classic malware trick"))
-            elif category == "iso":
-                out.append(finding(WARN, path, "program file sitting outside the disk image"))
-            else:
-                programs.append(path)
-        elif kind == "macro":
-            level = DANGER if category == "media" else WARN
-            out.append(finding(level, path, "Office format that can carry macros; open with macros disabled"))
-        elif kind == "archive" and category == "media":
-            out.append(finding(WARN, path, "archive inside a media torrent (unusual); it will be extracted and scanned"))
-        elif kind == "disk" and category == "media":
-            out.append(finding(WARN, path, "disk image inside a media torrent (unusual)"))
-        elif kind == "web" and category == "media":
-            out.append(finding(WARN, path, "web page inside a media torrent; it can run scripts when opened"))
-        elif kind == "junk":
-            out.append(finding(INFO, path, "web shortcut, usually an ad; ignore it"))
+        found, is_program = name_finding(path, category)
+        if found:
+            out.append(found)
+        if is_program:
+            programs.append(path)
         # The trick is a PASSWORD.txt (or a password-named archive) beside a locked archive;
         # program files such as GRUB's password.mod are just named after what they do.
-        if "password" in base.lower() and kind in ("archive", "sidecar", "junk"):
+        base = path.replace("\\", "/").rsplit("/", 1)[-1]
+        if "password" in base.lower() and kind_of(ext_of(path)) in ("archive", "sidecar", "junk"):
             out.append(finding(WARN, path, "mentions a password; password-protected archives can't be virus-scanned"))
     if programs:
         out.append(finding(INFO, "", f"{len(programs)} program file(s), expected for software; each will be scanned"))
         films = [p for p, s in files if kind_of(ext_of(p)) == "video" and s >= FULL_VIDEO]
         if films:
-            out.append(finding(WARN, films[0], "a full-length video alongside programs: a common trick is a "
-                                               "film that asks you to install a \"codec\" or \"player\""))
+            out.append(
+                finding(
+                    WARN,
+                    films[0],
+                    "a full-length video alongside programs: a common trick is a "
+                    'film that asks you to install a "codec" or "player"',
+                )
+            )
     if category == "media":
-        videos = [(p, s) for p, s in files if kind_of(ext_of(p)) == "video"]
-        if videos:
-            path, size = max(videos, key=lambda f: f[1])
-            if size < 50 * 1024**2 and QUALITY_RE.search(torrent_name + " " + path):
-                out.append(finding(WARN, path, f"largest video is only {human(size)}, far too small for its claimed quality; likely a fake"))
+        out.extend(fake_video_findings(files, torrent_name))
     if not inner and (not files or sum(s for _, s in files) == 0):
         out.append(finding(DANGER, "", "torrent has no content"))
     return out
@@ -273,31 +403,46 @@ def _zip(h: bytes) -> bool:
     return h[:2] == b"PK"
 
 
-EXPECTED_MAGIC = {
+EXPECTED_MAGIC: dict[str, Callable[[bytes], bool]] = {
     "mkv": lambda h: h[:4] == b"\x1a\x45\xdf\xa3",
     "webm": lambda h: h[:4] == b"\x1a\x45\xdf\xa3",
-    "mp4": _ftyp, "m4v": _ftyp, "mov": _ftyp, "m4a": _ftyp, "3gp": _ftyp,
+    "mp4": _ftyp,
+    "m4v": _ftyp,
+    "mov": _ftyp,
+    "m4a": _ftyp,
+    "3gp": _ftyp,
     "avi": lambda h: h[:4] == b"RIFF" and h[8:12] == b"AVI ",
     "wav": lambda h: h[:4] == b"RIFF" and h[8:12] == b"WAVE",
     "mp3": _mp3,
     "flac": lambda h: h[:4] == b"fLaC" or h[:3] == b"ID3",
-    "ogg": lambda h: h[:4] == b"OggS", "oga": lambda h: h[:4] == b"OggS", "opus": lambda h: h[:4] == b"OggS",
-    "wmv": lambda h: h[:4] == b"\x30\x26\xb2\x75", "wma": lambda h: h[:4] == b"\x30\x26\xb2\x75",
+    "ogg": lambda h: h[:4] == b"OggS",
+    "oga": lambda h: h[:4] == b"OggS",
+    "opus": lambda h: h[:4] == b"OggS",
+    "wmv": lambda h: h[:4] == b"\x30\x26\xb2\x75",
+    "wma": lambda h: h[:4] == b"\x30\x26\xb2\x75",
     "flv": lambda h: h[:3] == b"FLV",
     "ts": lambda h: h[:1] == b"\x47",
     "m2ts": lambda h: h[4:5] == b"\x47",
-    "mpg": lambda h: h[:3] == b"\x00\x00\x01", "mpeg": lambda h: h[:3] == b"\x00\x00\x01",
+    "mpg": lambda h: h[:3] == b"\x00\x00\x01",
+    "mpeg": lambda h: h[:3] == b"\x00\x00\x01",
     "pdf": lambda h: b"%PDF" in h[:1024],
-    "epub": _zip, "cbz": _zip, "docx": _zip, "xlsx": _zip, "pptx": _zip, "zip": _zip,
-    "rar": lambda h: h[:4] == b"Rar!", "cbr": lambda h: h[:4] == b"Rar!",
+    "epub": _zip,
+    "cbz": _zip,
+    "docx": _zip,
+    "xlsx": _zip,
+    "pptx": _zip,
+    "zip": _zip,
+    "rar": lambda h: h[:4] == b"Rar!",
+    "cbr": lambda h: h[:4] == b"Rar!",
     "7z": lambda h: h[:6] == b"7z\xbc\xaf\x27\x1c",
-    "jpg": lambda h: h[:3] == b"\xff\xd8\xff", "jpeg": lambda h: h[:3] == b"\xff\xd8\xff",
+    "jpg": lambda h: h[:3] == b"\xff\xd8\xff",
+    "jpeg": lambda h: h[:3] == b"\xff\xd8\xff",
     "png": lambda h: h[:8] == b"\x89PNG\r\n\x1a\n",
     "gif": lambda h: h[:4] == b"GIF8",
 }
 
 
-def sniff(path: str, head: bytes, category: str = "software") -> list[dict]:
+def sniff(path: str, head: bytes, category: str = "software") -> list[dict[str, Any]]:
     """Compare a file's real contents with what its extension claims."""
     if not head:
         return []
@@ -320,17 +465,24 @@ def sniff(path: str, head: bytes, category: str = "software") -> list[dict]:
     return []
 
 
-def packed_programs(d: Path) -> list[dict]:
+def packed_programs(d: Path) -> list[dict[str, Any]]:
     """Programs squeezed with UPX: it hides their code from virus scanners until they run,
-    which is why malware uses it. Its marker sits near the start of the file."""
+    which is why malware uses it. Its marker sits near the start of the file.
+    """
     out = []
     for sub in ("files", "extracted"):
         root = d / sub
         for rel, _size in walk_files(root) if root.exists() else []:
             head = read_head(root / rel, 4096)
             if head.startswith(tuple(m for m, _ in EXEC_MAGIC)) and (b"UPX!" in head or b"UPX0\x00" in head):
-                out.append(finding(WARN, rel, "program packed with UPX, which hides its code from virus scanners "
-                                              "(common in malware, rare in legitimate software)"))
+                out.append(
+                    finding(
+                        WARN,
+                        rel,
+                        "program packed with UPX, which hides its code from virus scanners "
+                        "(common in malware, rare in legitimate software)",
+                    )
+                )
     return out
 
 
@@ -338,31 +490,32 @@ def packed_programs(d: Path) -> list[dict]:
 
 
 class _Bdecoder:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes) -> None:
         self.d = data
         self.i = 0
         self.info_span: tuple[int, int] | None = None
 
-    def parse(self, depth: int = 0):
+    def parse(self, depth: int = 0) -> Any:
+        """Decode the next bencoded value."""
         if depth > 64:
             raise ValueError("nested too deeply")
-        c = self.d[self.i:self.i + 1]
+        c = self.d[self.i : self.i + 1]
         if c == b"i":
             end = self.d.index(b"e", self.i)
-            value = int(self.d[self.i + 1:end])
+            value = int(self.d[self.i + 1 : end])
             self.i = end + 1
             return value
         if c == b"l":
             self.i += 1
             items = []
-            while self.d[self.i:self.i + 1] != b"e":
+            while self.d[self.i : self.i + 1] != b"e":
                 items.append(self.parse(depth + 1))
             self.i += 1
             return items
         if c == b"d":
             self.i += 1
             obj = {}
-            while self.d[self.i:self.i + 1] != b"e":
+            while self.d[self.i : self.i + 1] != b"e":
                 key = self.parse(depth + 1)
                 start = self.i
                 obj[key] = self.parse(depth + 1)
@@ -373,18 +526,20 @@ class _Bdecoder:
         if c.isdigit():
             colon = self.d.index(b":", self.i)
             start = colon + 1
-            self.i = start + int(self.d[self.i:colon])
+            self.i = start + int(self.d[self.i : colon])
             if self.i > len(self.d):
                 raise ValueError("truncated torrent file")
-            return self.d[start:self.i]
+            return self.d[start : self.i]
         raise ValueError(f"invalid torrent data at byte {self.i}")
 
 
-def _text(b) -> str:
+def _text(b: object) -> str:
+    """Return a bencoded byte string as text, replacing undecodable bytes."""
     return b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
 
 
-def parse_torrent(data: bytes) -> dict:
+def parse_torrent(data: bytes) -> dict[str, Any]:
+    """Parse a .torrent's metadata: name, infohash, files and total size."""
     dec = _Bdecoder(data)
     try:
         meta = dec.parse()
@@ -413,7 +568,7 @@ def parse_torrent(data: bytes) -> dict:
     start, end = dec.info_span
     return {
         "name": name,
-        "infohash": hashlib.sha1(data[start:end]).hexdigest(),
+        "infohash": hashlib.sha1(data[start:end], usedforsecurity=False).hexdigest(),
         "files": files,
         "total": sum(s for _, s in files),
         "private": bool(info.get(b"private")),
@@ -424,6 +579,7 @@ def parse_torrent(data: bytes) -> dict:
 
 
 def human(n: float) -> str:
+    """Format a byte count for people, e.g. 1.5 GB."""
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
@@ -434,22 +590,32 @@ def human(n: float) -> str:
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
-def shown(s) -> str:
+def shown(s: object) -> str:
     """Torrent-controlled text, safe to print in a terminal: no escape sequences (they
     could repaint a REJECTED report as OK, or set the clipboard), no line breaks to fake
-    extra lines, and right-to-left tricks made visible. paint() adds the only escapes."""
+    extra lines, and right-to-left tricks made visible. paint() adds the only escapes.
+    """
     return CTRL_RE.sub("?", BIDI_RE.sub(lambda m: f"<U+{ord(m.group()):04X}>", str(s)))
 
 
 def paint(text: str, code: str) -> str:
+    """Wrap text in an ANSI colour code when printing to a terminal."""
     return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
 
 
-VERDICT_COLOR = {"OK": "32", "CLEAN": "1;32", "WARNING": "33", "SUSPICIOUS": "1;31", "REJECTED": "1;31", "INFECTED": "1;41;97"}
+VERDICT_COLOR = {
+    "OK": "32",
+    "CLEAN": "1;32",
+    "WARNING": "33",
+    "SUSPICIOUS": "1;31",
+    "REJECTED": "1;31",
+    "INFECTED": "1;41;97",
+}
 LEVEL_ICON = {INFECTED: ("✖", "1;31"), DANGER: ("✖", "31"), WARN: ("⚠", "33"), INFO: ("·", "2")}
 
 
-def print_findings(findings: list[dict], limit: int = 40) -> None:
+def print_findings(findings: list[dict[str, Any]], limit: int = 40) -> None:
+    """Print findings, worst first, up to limit lines."""
     if not findings:
         print("  no problems found")
         return
@@ -462,30 +628,36 @@ def print_findings(findings: list[dict], limit: int = 40) -> None:
         print(f"  … and {len(ordered) - limit} more (see `safetorrent report`)")
 
 
-def max_level(findings: list[dict]) -> int:
+def max_level(findings: list[dict[str, Any]]) -> int:
+    """Return the worst level among the findings (INFO if there are none)."""
     return max((f["level"] for f in findings), default=INFO)
 
 
 def now() -> str:
+    """Return the current UTC time as an ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+    """Run a command without a shell and without raising on failure; stdin is empty unless input is given."""
     if "input" not in kw:  # subprocess.run refuses stdin together with input
         kw.setdefault("stdin", subprocess.DEVNULL)
-    return subprocess.run(cmd, **kw)
+    kw.setdefault("check", False)
+    return subprocess.run(cmd, **kw)  # noqa: PLW1510  # pylint: disable=subprocess-run-check  # set just above
 
 
 def as_torrent_user(cmd: list[str]) -> list[str]:
     """For short commands that don't read untrusted data. Anything that does goes
-    through run_step(), so nothing it starts can outlive it."""
-    return ["runuser", "-u", TORRENT_USER, "--"] + cmd
+    through run_step(), so nothing it starts can outlive it.
+    """
+    return ["runuser", "-u", TORRENT_USER, "--", *cmd]
 
 
 STEP_PREFIX = "st-step-"  # not items: active_units() leaves these out
 
 
 def step_unit(kind: str, item_id: str = "") -> str:
+    """Return a unique systemd unit name for one step of a job."""
     return f"{STEP_PREFIX}{kind}-{item_id + '-' if item_id else ''}{secrets.token_hex(4)}"
 
 
@@ -493,14 +665,28 @@ def step_unit(kind: str, item_id: str = "") -> str:
 # hostile file can't gain privileges, sees the whole filesystem read-only (except the
 # ReadWritePaths each step adds), and can't touch devices, the kernel or namespaces.
 STEP_SANDBOX = (
-    "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "PrivateDevices=yes",
-    "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
-    "RestrictSUIDSGID=yes", "RestrictNamespaces=yes", "LockPersonality=yes", "CapabilityBoundingSet=",
-    "SystemCallArchitectures=native", "SystemCallFilter=@system-service", "TasksMax=64", "UMask=0077",
+    "NoNewPrivileges=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "RestrictSUIDSGID=yes",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "CapabilityBoundingSet=",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service",
+    "TasksMax=64",
+    "UMask=0077",
 )
 # A second layer behind the firewall: aria2 may reach the internet but never the Mac or the LAN.
-NO_PRIVATE_NETS = ("IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 "
-                   "fc00::/7 fe80::/10")
+NO_PRIVATE_NETS = (
+    "IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10"
+)
 
 
 # aria2 binds to the tunnel only (no connections at all without it), never uses IPv6,
@@ -509,6 +695,7 @@ ARIA2_NET = ("--interface=wg0", "--disable-ipv6=true", "--enable-dht6=false", "-
 
 
 def aria2_sandbox(*writable: Path) -> tuple[str, ...]:
+    """Return the systemd properties that confine aria2 to its folders and keep it off private networks."""
     return ("ReadWritePaths=" + " ".join(map(str, (*writable, TORRENT_HOME))), NO_PRIVATE_NETS)
 
 
@@ -518,19 +705,36 @@ def offline_sandbox(memory: str, writable: Path | None = None) -> tuple[str, ...
 
 
 def torrent_unit(cmd: list[str], unit: str, *props: str, pty: bool = False) -> list[str]:
-    """cmd as the torrent user, in a throwaway, sandboxed systemd unit. runuser leaves a
+    """Cmd as the torrent user, in a throwaway, sandboxed systemd unit. runuser leaves a
     forked or setsid() child running (one could keep a scanned file open for writing);
-    when a unit ends, systemd kills everything in its cgroup."""
-    return ["systemd-run", "--wait", "--pty" if pty else "--pipe", "--collect", "--quiet", f"--unit={unit}",
-            "-p", f"User={TORRENT_USER}", "-p", f"Group={TORRENT_USER}", "-p", "KillMode=control-group",
-            *[a for p in (*STEP_SANDBOX, *props) for a in ("-p", p)], "--", *cmd]
+    when a unit ends, systemd kills everything in its cgroup.
+    """
+    return [
+        "systemd-run",
+        "--wait",
+        "--pty" if pty else "--pipe",
+        "--collect",
+        "--quiet",
+        f"--unit={unit}",
+        "-p",
+        f"User={TORRENT_USER}",
+        "-p",
+        f"Group={TORRENT_USER}",
+        "-p",
+        "KillMode=control-group",
+        *[a for p in (*STEP_SANDBOX, *props) for a in ("-p", p)],
+        "--",
+        *cmd,
+    ]
 
 
 def stop_unit(unit: str) -> None:
+    """Stop a systemd unit, ignoring errors."""
     run(["systemctl", "stop", unit], capture_output=True)
 
 
-def run_step(cmd: list[str], unit: str, *props: str, **kw) -> subprocess.CompletedProcess:
+def run_step(cmd: list[str], unit: str, *props: str, **kw: Any) -> subprocess.CompletedProcess[Any]:
+    """Run a command as the torrent user in its own transient unit, stopping the unit if interrupted."""
     try:
         return run(torrent_unit(cmd, unit, *props), **kw)
     except BaseException:  # e.g. Ctrl-C or `safetorrent stop`: systemd-run is gone, the unit isn't
@@ -548,28 +752,32 @@ class StError(Exception):
 
 
 def die(msg: str) -> NoReturn:
+    """Stop the command with an error message for the user."""
     raise StError(msg)
 
 
-def emit(obj) -> None:
+def emit(obj: object) -> None:
+    """Print obj as one line of JSON (the app reads the last line)."""
     print(json.dumps(obj))
 
 
 def config_value(raw: str) -> str:
     """The value in KEY=value. Same rule in the CLI, the app and the VM: a quoted
-    value runs to its closing quote; otherwise a comment starts at " #"."""
+    value runs to its closing quote; otherwise a comment starts at " #".
+    """
     v = raw.strip()
     if v[:1] in ("'", '"'):
         return v[1:].split(v[0], 1)[0]
     return v.split(" #", 1)[0].strip()
 
 
-def load_config() -> dict:
+def load_config() -> dict[str, Any]:
+    """Return the config merged over DEFAULTS; secrets in the file are ignored."""
     cfg = dict(DEFAULTS)
     path = CONFIG_DIR / "config"
     if path.exists():
-        for line in path.read_text().splitlines():
-            line = line.strip()
+        for raw in path.read_text().splitlines():
+            line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
@@ -579,11 +787,13 @@ def load_config() -> dict:
 
 
 def inbox() -> Path:
+    """Return the folder the Mac copies .torrent files into."""
     user = os.environ.get("SUDO_USER")
     return Path(pwd.getpwnam(user).pw_dir if user else "/root") / "st-in"
 
 
 def item_dir(item_id: str) -> Path:
+    """Return the quarantine folder for a download id (or unique id prefix); exits if unknown."""
     if not re.fullmatch(r"[0-9a-f]{6,40}", item_id):
         die(f"not a valid download id: {item_id}")
     matches = sorted(QUARANTINE.glob(item_id + "*"))
@@ -594,11 +804,14 @@ def item_dir(item_id: str) -> Path:
     return matches[0]
 
 
-def load_meta(d: Path) -> dict:
-    return json.loads((d / "meta.json").read_text())
+def load_meta(d: Path) -> dict[str, Any]:
+    """Read a download's meta.json."""
+    meta: dict[str, Any] = json.loads((d / "meta.json").read_text())
+    return meta
 
 
-def save_meta(d: Path, meta: dict) -> None:
+def save_meta(d: Path, meta: dict[str, Any]) -> None:
+    """Write a download's meta.json atomically."""
     # A unique temp name: a background job and a status refresh may save at the same moment.
     fd, tmp = tempfile.mkstemp(prefix=".meta-", suffix=".tmp", dir=d)
     with os.fdopen(fd, "w") as fh:
@@ -608,6 +821,7 @@ def save_meta(d: Path, meta: dict) -> None:
 
 
 def walk_files(root: Path) -> list[tuple[str, int]]:
+    """Return (relative path, size) for every regular file under root, without following links."""
     out = []
     for dirpath, _dirs, names in os.walk(root):
         for n in names:
@@ -620,7 +834,8 @@ def walk_files(root: Path) -> list[tuple[str, int]]:
 
 def special_entries(root: Path) -> list[str]:
     """Symlinks, FIFOs, sockets and devices: walk_files skips them, so nothing scans
-    them, and they must never reach the Mac."""
+    them, and they must never reach the Mac.
+    """
     out = []
     for dirpath, dirs, names in os.walk(root):  # doesn't follow links to folders
         for n in dirs + names:
@@ -631,7 +846,7 @@ def special_entries(root: Path) -> list[str]:
     return sorted(out)
 
 
-def open_nofollow(path: Path):
+def open_nofollow(path: Path) -> IO[bytes]:
     """Open a file the torrent user can write to, refusing symlinks, FIFOs and devices."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -641,14 +856,16 @@ def open_nofollow(path: Path):
 
 
 def read_head(path: Path, n: int = 1024) -> bytes:
+    """Return the first n bytes of a file, refusing links and special files."""
     with open_nofollow(path) as fh:
         return fh.read(n)
 
 
-_HASHES: dict[tuple, str] = {}  # VirusTotal, the checksum and the manifest each hash the same files
+_HASHES: dict[tuple[Any, ...], str] = {}  # VirusTotal, the checksum and the manifest each hash the same files
 
 
 def sha256_file(path: Path) -> str:
+    """Return a file's SHA-256, cached by its inode and change times."""
     with open_nofollow(path) as fh:
         st_ = os.fstat(fh.fileno())
         key = (st_.st_dev, st_.st_ino, st_.st_size, st_.st_mtime_ns, st_.st_ctime_ns)
@@ -664,6 +881,7 @@ def sha256_file(path: Path) -> str:
 
 
 def iptables(binary: str, *args: str, check: bool = True) -> int:
+    """Run iptables or ip6tables and return its exit status."""
     return run([binary, "-w", *args], check=check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
 
 
@@ -679,7 +897,8 @@ IPV4_RE = re.compile(r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|
 
 def wg_endpoint() -> tuple[str, str] | None:
     """(IPv4, port) of the WireGuard server, or None if there's no config or the
-    endpoint isn't a literal IPv4 address (a hostname can't be pinned in the firewall)."""
+    endpoint isn't a literal IPv4 address (a hostname can't be pinned in the firewall).
+    """
     try:
         text = WG_CONF.read_text(errors="replace")
     except OSError:
@@ -690,14 +909,16 @@ def wg_endpoint() -> tuple[str, str] | None:
     return m.group(1), m.group(2)
 
 
-def dns_resolver(cfg: dict | None = None) -> str:
+def dns_resolver(cfg: Config | None = None) -> str:
+    """Return the configured DNS resolver if it is a valid IPv4 address, else the default."""
     value = (cfg if cfg is not None else load_config()).get("DNS_RESOLVER", DEFAULTS["DNS_RESOLVER"]).strip()
     return value if IPV4_RE.fullmatch(value) else DEFAULTS["DNS_RESOLVER"]
 
 
 def firewall_rules(use_vpn: bool, endpoint: tuple[str, str] | None, resolver: str) -> dict[str, list[str]]:
-    """Every rule, written the way `iptables -S` prints it back, so firewall_ok() can
-    compare what's loaded with what should be. For the torrent user (ST_OUT):
+    """Return every firewall rule, written the way `iptables -S` prints it back.
+
+    That lets firewall_ok() compare what's loaded with what should be. For the torrent user (ST_OUT):
 
     - never the Mac or the LAN; never anything over IPv6 (N-3);
     - with the VPN: only out through wg0, plus the tunnel's own encrypted UDP to the
@@ -711,16 +932,22 @@ def firewall_rules(use_vpn: bool, endpoint: tuple[str, str] | None, resolver: st
     dns: list[str] = []
     if use_vpn:
         for proto in ("udp", "tcp"):
-            v4.append(f"-A ST_OUT ! -d {resolver}/32 -p {proto} -m {proto} --dport 53 "
-                      "-j REJECT --reject-with icmp-port-unreachable")
+            v4.append(
+                f"-A ST_OUT ! -d {resolver}/32 -p {proto} -m {proto} --dport 53 "
+                "-j REJECT --reject-with icmp-port-unreachable"
+            )
         v4.append("-A ST_OUT -o wg0 -j RETURN")
         if endpoint:
             ip, port = endpoint
-            v4.append(f"-A ST_OUT -d {ip}/32 -p udp -m udp --dport {port} -m mark --mark 0x{int(WG_FWMARK):x} "
-                      "-j RETURN")
+            v4.append(
+                f"-A ST_OUT -d {ip}/32 -p udp -m udp --dport {port} -m mark --mark 0x{int(WG_FWMARK):x} -j RETURN"
+            )
         v4.append("-A ST_OUT -j REJECT --reject-with icmp-port-unreachable")
-        dns = ["-A ST_DNS -o lo -j RETURN", f"-A ST_DNS -d {resolver}/32 -o wg0 -j RETURN",
-               "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable"]
+        dns = [
+            "-A ST_DNS -o lo -j RETURN",
+            f"-A ST_DNS -d {resolver}/32 -o wg0 -j RETURN",
+            "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable",
+        ]
     v6 = ["-A ST_OUT -o lo -j RETURN", "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"]
     return {"iptables": v4, "ip6tables": v6, "dns": dns}
 
@@ -729,13 +956,15 @@ def _restore_text(chains: dict[str, list[str]]) -> str:
     """An iptables-restore file that redefines (and so empties) each chain and refills
     it in the same commit. Ubuntu's iptables is iptables-nft: the whole file is one
     nftables transaction, so there is never a moment with an empty chain, and a file
-    that fails to load changes nothing (N-5)."""
+    that fails to load changes nothing (N-5).
+    """
     lines = ["*filter"] + [f":{name} - [0:0]" for name in chains]
     lines += [rule for rules in chains.values() for rule in rules]
-    return "\n".join(lines + ["COMMIT", ""])
+    return "\n".join([*lines, "COMMIT", ""])
 
 
 def ensure_jump(binary: str, *match: str, chain: str) -> None:
+    """Make sure OUTPUT jumps to chain for matching packets, adding the rule if it is missing."""
     if iptables(binary, "-C", "OUTPUT", *match, "-j", chain, check=False) != 0:
         iptables(binary, "-I", "OUTPUT", "1", *match, "-j", chain)
 
@@ -751,11 +980,12 @@ def apply_firewall(use_vpn: bool) -> None:
         chains = {"ST_OUT": rules[binary]}
         if binary == "iptables":
             chains["ST_DNS"] = rules["dns"]
-        res = run([f"{binary}-restore", "-w", "--noflush"], input=_restore_text(chains), text=True,
-                  capture_output=True)
+        res = run([f"{binary}-restore", "-w", "--noflush"], input=_restore_text(chains), text=True, capture_output=True)
         if res.returncode != 0:
-            raise StError(f"the firewall rules didn't load ({(res.stderr.strip().splitlines() or ['?'])[-1]}); "
-                          "the previous rules are still in place")
+            raise StError(
+                f"the firewall rules didn't load ({(res.stderr.strip().splitlines() or ['?'])[-1]}); "
+                "the previous rules are still in place"
+            )
         ensure_jump(binary, *OWNER, chain="ST_OUT")
     for match in DNS_MATCHES:
         ensure_jump("iptables", *match, chain="ST_DNS")
@@ -766,11 +996,14 @@ def disable_ipv6() -> None:
     want = "net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n"
     if not SYSCTL_CONF.exists() or SYSCTL_CONF.read_text() != want:
         SYSCTL_CONF.write_text(want)
-    run(["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"],
-        capture_output=True)
+    run(
+        ["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"],
+        capture_output=True,
+    )
 
 
 def ipv6_disabled() -> bool:
+    """Return True if IPv6 is switched off in the VM."""
     try:
         return Path("/proc/sys/net/ipv6/conf/all/disable_ipv6").read_text().strip() == "1"
     except OSError:
@@ -788,32 +1021,45 @@ def use_resolver(resolver: str) -> None:
 
 
 def public_ip_as_torrent_user() -> str | None:
-    res = run(as_torrent_user(["curl", "-4", "-s", "--max-time", "15", "https://api.ipify.org"]),
-              capture_output=True, text=True)
+    """Return the public IP the torrent user's traffic leaves from, or None."""
+    res = run(
+        as_torrent_user(["curl", "-4", "-s", "--max-time", "15", "https://api.ipify.org"]),
+        capture_output=True,
+        text=True,
+    )
     ip = res.stdout.strip()
     return ip if res.returncode == 0 and re.fullmatch(r"[\d.]+", ip) else None
 
 
-VPN_EXPIRED_HELP = ("Proton isn't answering this WireGuard config: the server may be down or blocked "
-                    "on this network, or the config has expired. Try again later, or download a new one from "
-                    "account.protonvpn.com > WireGuard (GNU/Linux, a P2P server) and import it.")
-VPN_NO_TRAFFIC_HELP = ("The VPN is connected (Proton answered recently), but traffic isn't getting through it. "
-                       "That points to this network or the VPN server, not an expired config. Try again later "
-                       "or pick another server.")
+VPN_EXPIRED_HELP = (
+    "Proton isn't answering this WireGuard config: the server may be down or blocked "
+    "on this network, or the config has expired. Try again later, or download a new one from "
+    "account.protonvpn.com > WireGuard (GNU/Linux, a P2P server) and import it."
+)
+VPN_NO_TRAFFIC_HELP = (
+    "The VPN is connected (Proton answered recently), but traffic isn't getting through it. "
+    "That points to this network or the VPN server, not an expired config. Try again later "
+    "or pick another server."
+)
 
 
 def vpn_help(age: float | None) -> str:
     """Why the VPN isn't passing traffic, from the last handshake: a recent one means Proton
-    accepts the config, so don't tell the person to replace it."""
+    accepts the config, so don't tell the person to replace it.
+    """
     return VPN_NO_TRAFFIC_HELP if age is not None and age < 180 else VPN_EXPIRED_HELP
+
+
 VPN_STATE = STATE_DIR / "vpn-state.json"
 
 
 def wg_up() -> bool:
+    """Return True if the WireGuard interface exists."""
     return run(["ip", "link", "show", "wg0"], capture_output=True).returncode == 0
 
 
 def handshake_age() -> float | None:
+    """Return seconds since the last WireGuard handshake, or None if there hasn't been one."""
     res = run(["wg", "show", "wg0", "latest-handshakes"], capture_output=True, text=True)
     stamps = [int(line.split()[1]) for line in res.stdout.splitlines() if len(line.split()) == 2]
     if not stamps or max(stamps) == 0:
@@ -822,6 +1068,7 @@ def handshake_age() -> float | None:
 
 
 def vpn_up() -> str:
+    """Bring up the WireGuard tunnel from the imported config and return the exit IP."""
     conf = Path("/etc/wireguard/wg0.conf")
     if not conf.exists():
         die("The VPN is switched on but no WireGuard config has been imported yet.")
@@ -846,7 +1093,8 @@ def vpn_healthy() -> str | None:
     if wg_up():
         age = handshake_age()
         if age is not None and age < 200 and VPN_STATE.exists():
-            return json.loads(VPN_STATE.read_text())["ip"]
+            ip: str = json.loads(VPN_STATE.read_text())["ip"]
+            return ip
     try:
         return vpn_up()
     except StError:
@@ -854,6 +1102,7 @@ def vpn_healthy() -> str | None:
 
 
 def vpn_down() -> None:
+    """Take the WireGuard tunnel down if it is up."""
     if run(["ip", "link", "show", "wg0"], capture_output=True).returncode != 0:
         return
     if run(["wg-quick", "down", "wg0"], capture_output=True).returncode != 0:
@@ -863,15 +1112,18 @@ def vpn_down() -> None:
 
 
 def strip_wg_dns(text: str) -> str:
+    """Remove DNS= lines from a WireGuard config (DNS is pinned by the firewall instead)."""
     return "".join(ln for ln in text.splitlines(keepends=True) if not re.match(r"(?i)^\s*DNS\s*=", ln))
 
 
 def strip_wg_ipv6(text: str) -> str:
     """Drop IPv6 entries from Address and AllowedIPs. IPv6 is off in the guest, so
-    wg-quick would fail adding them and the VPN would never come up."""
+    wg-quick would fail adding them and the VPN would never come up.
+    """
     out = []
-    for ln in text.splitlines(keepends=True):
-        m = re.match(r"(?i)^(\s*(?:Address|AllowedIPs)\s*=\s*)(.*?)(\r?\n?)$", ln)
+    for raw in text.splitlines(keepends=True):
+        ln = raw
+        m = re.match(r"(?i)^(\s*(?:Address|AllowedIPs)\s*=\s*)(.*?)(\r?\n?)$", raw)
         if m:
             kept = [v.strip() for v in m.group(2).split(",") if v.strip() and ":" not in v]
             if not kept:
@@ -903,18 +1155,20 @@ def sync_inbox() -> None:
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             data = src.read_bytes()
             if name == "config":
-                data = b"".join(ln for ln in data.splitlines(keepends=True)
-                                if not SECRET_LINE.match(ln.decode("utf-8", "replace")))
+                data = b"".join(
+                    ln for ln in data.splitlines(keepends=True) if not SECRET_LINE.match(ln.decode("utf-8", "replace"))
+                )
             dest.write_bytes(data)
             os.chmod(dest, 0o600)
             src.unlink()
 
 
-def vpn_enabled(cfg: dict) -> bool:
+def vpn_enabled(cfg: Config) -> bool:
+    """Return True if the config switches the VPN on."""
     return cfg["USE_VPN"].lower() in ("yes", "true", "1")
 
 
-def prepare(cfg: dict) -> str | None:
+def prepare(cfg: Config) -> str | None:
     """Make networking safe before anything touches a torrent. Returns VPN exit IP."""
     sync_inbox()
     cfg.update(load_config())
@@ -928,11 +1182,13 @@ def prepare(cfg: dict) -> str | None:
 
 # ---------------------------------------------------------------- health gate
 
+
 def _normal(rules: list[str]) -> list[str]:
     return [r.strip() for r in rules if r.startswith("-A ")]
 
 
 def firewall_ok(use_vpn: bool) -> bool:
+    """Return True if the loaded firewall rules are exactly the ones they should be."""
     want = firewall_rules(use_vpn, wg_endpoint(), dns_resolver())
     for binary in ("iptables", "ip6tables"):
         rules = run([binary, "-w", "-S", "ST_OUT"], capture_output=True, text=True).stdout.splitlines()
@@ -951,26 +1207,33 @@ def firewall_ok(use_vpn: bool) -> bool:
 
 
 def ensure_firewall(use_vpn: bool) -> None:
+    """Load the firewall rules unless the right ones are already loaded."""
     # Reloading is atomic, but a correct firewall is still left alone.
     disable_ipv6()
     if not firewall_ok(use_vpn):
         apply_firewall(use_vpn)
 
 
-def virusdb_check() -> tuple:
+def virusdb_check() -> tuple[Any, ...]:
+    """Return the health check for ClamAV's virus definitions as (state, title, detail, fix)."""
     daily = sorted(CLAMAV_DB.glob("daily.c[lv]d"))
     if not daily:
         return "block", "Virus definitions missing", "ClamAV has nothing to scan with", "update"
     age = (time.time() - daily[0].stat().st_mtime) / 86400
     if age > 7:
-        return ("block", "Virus definitions are out of date",
-                f"Last updated {age:.0f} days ago; scans would miss new malware", "update")
+        return (
+            "block",
+            "Virus definitions are out of date",
+            f"Last updated {age:.0f} days ago; scans would miss new malware",
+            "update",
+        )
     if age > 3:
         return "warn", "Virus definitions are getting old", f"Last updated {age:.0f} days ago", "update"
     return "ok", "Virus definitions are current", "Updated today" if age < 1 else f"Updated {age:.0f} day(s) ago"
 
 
-def disk_check(free: int) -> tuple:
+def disk_check(free: int) -> tuple[Any, ...]:
+    """Return the health check for free quarantine space as (state, title, detail, fix)."""
     if free < 5 * 1024**3:
         return "block", "Quarantine is almost full", f"Only {human(free)} free; delete old downloads", "purge"
     if free < 20 * 1024**3:
@@ -993,35 +1256,56 @@ def quarantine_disk_ok(mounts_text: str | None = None) -> bool:
     return False
 
 
-def check_health(cfg: dict) -> dict:
+def check_health(cfg: Config) -> dict[str, Any]:
     """Every check a download depends on. 'block' results stop all downloads."""
     sync_inbox()
     cfg.update(load_config())
-    checks: list[dict] = []
+    checks: list[dict[str, Any]] = []
 
-    def add(key: str, state: str, title: str, detail: str, fix: str | None = None):
+    def add(key: str, state: str, title: str, detail: str, fix: str | None = None) -> None:
         checks.append({"id": key, "state": state, "title": title, "detail": detail, "fix": fix})
 
-    shared = [ln.split()[1] for ln in Path("/proc/mounts").read_text().splitlines()
-              if ln.split()[2] in ("virtiofs", "9p", "fuse.sshfs")]
+    shared = [
+        ln.split()[1]
+        for ln in Path("/proc/mounts").read_text().splitlines()
+        if ln.split()[2] in ("virtiofs", "9p", "fuse.sshfs")
+    ]
     if shared:
-        add("isolation", "block", "Mac folders are shared into the VM",
-            "Downloads could reach your files: " + ", ".join(shared), "rebuild")
+        add(
+            "isolation",
+            "block",
+            "Mac folders are shared into the VM",
+            "Downloads could reach your files: " + ", ".join(shared),
+            "rebuild",
+        )
     else:
         add("isolation", "ok", "VM is sealed off", "No Mac folders are shared with it")
 
     if quarantine_disk_ok():
-        add("quarantine_disk", "ok", "Downloads are on their own disk", "Nothing on it can run, and the system disk "
-            "is restored after every job")
+        add(
+            "quarantine_disk",
+            "ok",
+            "Downloads are on their own disk",
+            "Nothing on it can run, and the system disk is restored after every job",
+        )
     else:
-        add("quarantine_disk", "block", "The quarantine disk isn't mounted safely",
-            "Downloads must go to their own noexec disk at /srv/quarantine", "rebuild")
+        add(
+            "quarantine_disk",
+            "block",
+            "The quarantine disk isn't mounted safely",
+            "Downloads must go to their own noexec disk at /srv/quarantine",
+            "rebuild",
+        )
 
     use_vpn = vpn_enabled(cfg)
     ensure_firewall(use_vpn)
     if firewall_ok(use_vpn):
-        add("firewall", "ok", "Firewall is up",
-            "The downloader can't reach your Mac or home network" + (" and only uses the VPN" if use_vpn else ""))
+        add(
+            "firewall",
+            "ok",
+            "Firewall is up",
+            "The downloader can't reach your Mac or home network" + (" and only uses the VPN" if use_vpn else ""),
+        )
     else:
         add("firewall", "block", "Firewall rules are missing", "Couldn't lock down the downloader's network access")
 
@@ -1036,8 +1320,13 @@ def check_health(cfg: dict) -> dict:
                 add("vpn", "block", "Proton VPN isn't passing traffic", vpn_help(handshake_age()), "import_vpn")
     else:
         vpn_down()
-        add("vpn", "block", "VPN is off", "Downloads need the VPN: other people in the torrent would see your real IP "
-            "address", "enable_vpn")
+        add(
+            "vpn",
+            "block",
+            "VPN is off",
+            "Downloads need the VPN: other people in the torrent would see your real IP address",
+            "enable_vpn",
+        )
 
     add("virusdb", *virusdb_check())
     add("tools", *tools_check())
@@ -1049,7 +1338,8 @@ def check_health(cfg: dict) -> dict:
     return {"checks": checks, "blocked": bool(blocked), "at": now()}
 
 
-def enforce(cfg: dict) -> dict:
+def enforce(cfg: Config) -> dict[str, Any]:
+    """Run the health checks and stop with an error if any of them blocks downloads."""
     health = check_health(cfg)
     if health["blocked"]:
         problems = "; ".join(f"{c['title']} ({c['detail']})" for c in health["checks"] if c["state"] == "block")
@@ -1060,7 +1350,8 @@ def enforce(cfg: dict) -> dict:
 # ---------------------------------------------------------------- pipeline steps
 
 
-def obtain_torrent(src: Path, cfg: dict) -> bytes:
+def obtain_torrent(src: Path, cfg: Config) -> bytes:
+    """Return the .torrent bytes for an inbox file, fetching a magnet link's metadata if needed."""
     if src.suffix == ".torrent":
         return src.read_bytes()
     magnet = src.read_text().strip()
@@ -1073,16 +1364,31 @@ def obtain_torrent(src: Path, cfg: dict) -> bytes:
         shutil.chown(tmp, TORRENT_USER, TORRENT_USER)
         print("Fetching the torrent's file list from peers (nothing is downloaded yet)…", flush=True)
         timeout = cfg["METADATA_TIMEOUT_SECONDS"]
-        run_step([
-            "aria2c", "--bt-metadata-only=true", "--bt-save-metadata=true",
-            f"--dir={tmp}", "--enable-dht=true", f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
-            f"--dht-entry-point={DHT_BOOTSTRAP}", *ARIA2_NET,
-            "--console-log-level=error", "--summary-interval=0", "--quiet=true", magnet,
-        ], step_unit("metadata"), f"RuntimeMaxSec={timeout}", *aria2_sandbox(tmp))
+        run_step(
+            [
+                "aria2c",
+                "--bt-metadata-only=true",
+                "--bt-save-metadata=true",
+                f"--dir={tmp}",
+                "--enable-dht=true",
+                f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
+                f"--dht-entry-point={DHT_BOOTSTRAP}",
+                *ARIA2_NET,
+                "--console-log-level=error",
+                "--summary-interval=0",
+                "--quiet=true",
+                magnet,
+            ],
+            step_unit("metadata"),
+            f"RuntimeMaxSec={timeout}",
+            *aria2_sandbox(tmp),
+        )
         found = sorted(tmp.glob("*.torrent"))
         if not found:
-            die(f"couldn't get the torrent's file list within {timeout}s. The torrent may be dead "
-                "(no peers); try again later or use a .torrent file.")
+            die(
+                f"couldn't get the torrent's file list within {timeout}s. The torrent may be dead "
+                "(no peers); try again later or use a .torrent file."
+            )
         with open_nofollow(found[0]) as fh:
             return fh.read()
     finally:
@@ -1093,33 +1399,83 @@ def obtain_torrent(src: Path, cfg: dict) -> bytes:
 # scripts from PDFs, yara matches YARA rules, osslsigncode checks Windows signatures,
 # fangfrisch fetches extra ClamAV signatures.
 # `safetorrent update` installs them.
-SCAN_PACKAGES = {"ffmpeg": "ffmpeg", "python3-pikepdf": "pikepdf", "python3-yara": "yara", "osslsigncode": "osslsigncode",
-                 "fangfrisch": "fangfrisch"}
+SCAN_PACKAGES = {
+    "ffmpeg": "ffmpeg",
+    "python3-pikepdf": "pikepdf",
+    "python3-yara": "yara",
+    "osslsigncode": "osslsigncode",
+    "fangfrisch": "fangfrisch",
+}
 
 
 def python_module_ok(name: str) -> bool:
+    """Return True if the system Python can import the module."""
     return run(["/usr/bin/python3", "-I", "-c", f"import {name}"], capture_output=True).returncode == 0
 
 
 def missing_packages() -> list[str]:
-    return [pkg for pkg, what in SCAN_PACKAGES.items()
-            if not (shutil.which(what) if pkg == what else python_module_ok(what))]
+    """Return the scanning packages that aren't installed."""
+    return [
+        pkg
+        for pkg, what in SCAN_PACKAGES.items()
+        if not (shutil.which(what) if pkg == what else python_module_ok(what))
+    ]
 
 
-def tools_check() -> tuple:
+def tools_check() -> tuple[Any, ...]:
+    """Return the health check for the scanning tools as (state, title, detail, fix)."""
     missing = missing_packages()
     if missing:
-        return ("block", "Scanning tools are missing", f"Not installed yet: {', '.join(missing)}. "
-                "Update installs them.", "update")
+        return (
+            "block",
+            "Scanning tools are missing",
+            f"Not installed yet: {', '.join(missing)}. Update installs them.",
+            "update",
+        )
     return "ok", "Scanning tools installed", "ClamAV, YARA, and ffmpeg/pikepdf for rebuilding media"
 
 
-def set_phase(d: Path, meta: dict, phase: str) -> None:
+def set_phase(d: Path, meta: dict[str, Any], phase: str) -> None:
+    """Record the job's current phase in its meta.json."""
     meta["phase"] = phase
     save_meta(d, meta)
 
 
-def download(d: Path, meta: dict, cfg: dict, background: bool = False) -> bool:
+def wait_for_aria2(proc: subprocess.Popen[Any], cfg: Config) -> tuple[bool, str | None]:
+    """Wait for aria2 to finish, checking the VPN every 15s; returns (succeeded, why it was stopped)."""
+    ok, reason = False, None
+    try:
+        while True:
+            try:
+                ok = proc.wait(timeout=15) == 0
+                break
+            except subprocess.TimeoutExpired:
+                if vpn_enabled(cfg) and not vpn_healthy():
+                    reason = "The VPN stopped passing traffic, so the download was stopped. " + vpn_help(
+                        handshake_age()
+                    )
+                    break
+    except KeyboardInterrupt:
+        reason = "Stopped."
+    return ok, reason
+
+
+def stop_aria2(proc: subprocess.Popen[Any], unit: str) -> None:
+    """Stop aria2 (letting it save its resume state) and everything left in its unit."""
+    if proc.poll() is None:
+        # aria2c saves its resume state on SIGTERM.
+        run(["systemctl", "kill", "--signal=SIGTERM", unit], capture_output=True)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=20)
+    # Always, even when aria2 exited by itself: kills anything it left behind, so
+    # nothing can hold a file open for writing once files/ is locked below.
+    stop_unit(unit)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def download(d: Path, meta: dict[str, Any], cfg: Config, background: bool = False) -> bool:
     """Run aria2c. In the background, log progress to a file for the GUI.
 
     A watchdog checks the VPN every 15s; if the tunnel dies and can't be
@@ -1140,44 +1496,33 @@ def download(d: Path, meta: dict, cfg: dict, background: bool = False) -> bool:
     save_meta(d, meta)
     log = d / "aria2.log"
     unit = step_unit("aria2", meta["id"])
-    cmd = torrent_unit([
-        "aria2c", f"--dir={files_dir}", f"--seed-time={cfg['SEED_MINUTES']}",
-        f"--bt-stop-timeout={int(cfg['STALL_TIMEOUT_MINUTES']) * 60}",
-        "--file-allocation=none", f"--check-integrity={str(resuming).lower()}", *ARIA2_NET,
-        "--enable-dht=true", f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
-        f"--dht-entry-point={DHT_BOOTSTRAP}", "--auto-file-renaming=false",
-        "--allow-overwrite=true", "--console-log-level=warn",
-        f"--summary-interval={2 if background else 0}",
-        f"--show-console-readout={'false' if background else 'true'}",
-        str(d / "source.torrent"),
-    ], unit, *aria2_sandbox(files_dir), pty=not background and sys.stdout.isatty())  # a pty keeps aria2's live readout
-    out = open(log, "w") if background else None
+    cmd = torrent_unit(
+        [
+            "aria2c",
+            f"--dir={files_dir}",
+            f"--seed-time={cfg['SEED_MINUTES']}",
+            f"--bt-stop-timeout={int(cfg['STALL_TIMEOUT_MINUTES']) * 60}",
+            "--file-allocation=none",
+            f"--check-integrity={str(resuming).lower()}",
+            *ARIA2_NET,
+            "--enable-dht=true",
+            f"--dht-file-path={TORRENT_HOME / 'dht.dat'}",
+            f"--dht-entry-point={DHT_BOOTSTRAP}",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=true",
+            "--console-log-level=warn",
+            f"--summary-interval={2 if background else 0}",
+            f"--show-console-readout={'false' if background else 'true'}",
+            str(d / "source.torrent"),
+        ],
+        unit,
+        *aria2_sandbox(files_dir),
+        pty=not background and sys.stdout.isatty(),
+    )  # a pty keeps aria2's live readout
+    out = open(log, "w") if background else None  # noqa: SIM115 - closed below, after aria2 exits
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT if out else None)
-    ok, reason = False, None
-    try:
-        while True:
-            try:
-                ok = proc.wait(timeout=15) == 0
-                break
-            except subprocess.TimeoutExpired:
-                if vpn_enabled(cfg) and not vpn_healthy():
-                    reason = "The VPN stopped passing traffic, so the download was stopped. " + vpn_help(handshake_age())
-                    break
-    except KeyboardInterrupt:
-        reason = "Stopped."
-    if proc.poll() is None:
-        # aria2c saves its resume state on SIGTERM.
-        run(["systemctl", "kill", "--signal=SIGTERM", unit], capture_output=True)
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            pass
-    # Always, even when aria2 exited by itself: kills anything it left behind, so
-    # nothing can hold a file open for writing once files/ is locked below.
-    stop_unit(unit)
-    if proc.poll() is None:
-        proc.kill()
-        proc.wait()
+    ok, reason = wait_for_aria2(proc, cfg)
+    stop_aria2(proc, unit)
     if out:
         out.close()
     if ok:
@@ -1187,8 +1532,11 @@ def download(d: Path, meta: dict, cfg: dict, background: bool = False) -> bool:
     if ok:
         meta.update(status="downloaded", phase="")
     else:
-        meta.update(status="vpn-failed" if reason and "VPN" in reason else "incomplete",
-                    phase="", error=reason or "The download stopped before finishing (no peers, or stalled).")
+        meta.update(
+            status="vpn-failed" if reason and "VPN" in reason else "incomplete",
+            phase="",
+            error=reason or "The download stopped before finishing (no peers, or stalled).",
+        )
     save_meta(d, meta)
     if not ok and not background:
         print(paint("\n" + meta["error"], "33"))
@@ -1200,7 +1548,8 @@ PROGRESS_RE = re.compile(r"\[#\w+ ([\d.]+\w+)/([\d.]+\w+)\((\d+)%\)([^\]]*)\]")
 SEEDING_RE = re.compile(r"\[#\w+ SEED\(([\d.]+)\)([^\]]*)\]")
 
 
-def download_progress(d: Path) -> dict | None:
+def download_progress(d: Path) -> dict[str, Any] | None:
+    """Return aria2's latest progress line for a download, parsed, or None."""
     log = d / "aria2.log"
     if not log.exists():
         return None
@@ -1209,9 +1558,11 @@ def download_progress(d: Path) -> dict | None:
         tail = fh.read().decode("utf-8", "replace")
     line = (re.findall(r"\[#\w+ [^\]]*\]", tail) or [""])[-1]
 
-    def field(name):
+    def field(name: str) -> str | None:
+        """Return the value after name: in the progress line, or None."""
         m = re.search(name + r":([\w.]+)", line)
         return m.group(1) if m else None
+
     seeding = SEEDING_RE.match(line)
     if seeding:  # finished; aria2 prints only the share ratio while seeding
         return {"seeding": True, "ratio": seeding.group(1), "percent": 100, "peers": field("CN")}
@@ -1219,8 +1570,14 @@ def download_progress(d: Path) -> dict | None:
     if not m:
         return None
     done, total, pct, _rest = m.groups()
-    return {"done": done, "total": total, "percent": int(pct), "peers": field("CN"),
-            "speed": field("DL"), "eta": field("ETA")}
+    return {
+        "done": done,
+        "total": total,
+        "percent": int(pct),
+        "peers": field("CN"),
+        "speed": field("DL"),
+        "eta": field("ETA"),
+    }
 
 
 DISK_RESERVE = 1024**3  # unpacking stops if the VM's free space falls below this
@@ -1228,18 +1585,20 @@ DISK_POLL_SECONDS = 2
 
 
 @contextlib.contextmanager
-def disk_guard(unit: str):
+def disk_guard(unit: str) -> Iterator[threading.Event]:
     """Stop `unit` if the VM's disk is about to fill. An archive's listing states its
     unpacked size, but a hostile one can lie; this catches it while it unpacks.
-    Yields an Event that's set if the unit was stopped."""
+    Yields an Event that's set if the unit was stopped.
+    """
     tripped, done = threading.Event(), threading.Event()
 
-    def watch():
+    def watch() -> None:
         while not done.wait(DISK_POLL_SECONDS):
             if shutil.disk_usage(QUARANTINE).free < DISK_RESERVE:
                 tripped.set()
                 stop_unit(unit)
                 return
+
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
@@ -1249,86 +1608,157 @@ def disk_guard(unit: str):
         watcher.join()
 
 
-def extract_archives(d: Path, files: list[tuple[str, int]], root: Path, cfg: dict, category: str,
-                     depth: int = 0) -> list[dict]:
+def unpackable(ext: str) -> bool:
+    """Return True for an extension 7-Zip unpacks for checking: archives and OS images."""
+    return kind_of(ext) == "archive" or ext in UNPACKABLE_IMAGES
+
+
+def later_volume(name: str) -> bool:
+    """Return True for the second or later volume of a multi-part archive (unpacked with the first)."""
+    m = re.search(r"\.part(\d+)\.rar$", name)
+    return bool(
+        (m and int(m.group(1)) != 1)
+        or re.search(r"\.(r\d\d|z\d\d)$", name)
+        or (re.search(r"\.\d{3}$", name) and not name.endswith(".001"))
+    )
+
+
+def archive_listing(
+    d: Path, sevenz: str, src: Path, rel: str, *, size: int, max_bytes: int
+) -> tuple[int, dict[str, Any] | None]:
+    """List an archive (as the torrent user): its unpacked size, and a finding if it mustn't be unpacked."""
+    listing = run_step(
+        [sevenz, "l", "-slt", NOPASS, "--", str(src)],
+        step_unit("7z", d.name),
+        *offline_sandbox("1G"),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    text = listing.stdout + listing.stderr
+    if re.search(r"Wrong password|Encrypted = \+|Can not open encrypted", text):
+        return 0, finding(
+            DANGER,
+            rel,
+            "password-protected archive: can't be scanned (a common way to smuggle malware)",
+            encrypted=True,
+        )
+    unpacked = sum(int(n) for n in re.findall(r"^Size = (\d+)", listing.stdout, re.M))
+    free = shutil.disk_usage(QUARANTINE).free
+    if unpacked > min(max_bytes, free * 0.9) or (unpacked > 1024**3 and size and unpacked / size > 1000):
+        return unpacked, finding(
+            DANGER,
+            rel,
+            f"archive would unpack to {human(unpacked)}: too big to scan safely (possible zip bomb)",
+        )
+    return unpacked, None
+
+
+def unpack_archive(
+    d: Path, sevenz: str, src: Path, dest: Path, rel: str, *, unpacked: int
+) -> tuple[dict[str, Any] | None, bool]:
+    """Unpack an archive into dest as the torrent user, offline; returns (finding, whether to inspect dest)."""
+    extracted_root = d / "extracted"
+    # dest is inside extracted/, which the torrent user can write to. Root must never
+    # create it: `install -d -o torrent` follows a planted symlink and hands the
+    # target to the torrent user. Created as that user, a planted link gets it nothing.
+    if dest.is_symlink() or dest.exists():
+        return finding(DANGER, rel, "something was already where this archive unpacks (possible tampering)"), False
+    run(as_torrent_user(["mkdir", "-p", "--", str(dest)]))
+    if not os.path.realpath(dest).startswith(os.path.realpath(extracted_root) + os.sep):
+        msg = "the folder this archive unpacks into points outside quarantine (possible tampering)"
+        return finding(DANGER, rel, msg), False
+    unit = step_unit("7z", d.name)
+    with disk_guard(unit) as filled_disk:
+        res = run_step(
+            [sevenz, "x", "-y", NOPASS, f"-o{dest}", "--", str(src)],
+            unit,
+            "RuntimeMaxSec=3600",
+            *offline_sandbox("1G", extracted_root),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    if filled_disk.is_set():
+        shutil.rmtree(dest, ignore_errors=True)  # the unit is stopped: nothing is writing here any more
+        return finding(
+            DANGER,
+            rel,
+            f"unpacking was stopped because it was filling the VM's disk, far past "
+            f"the {human(unpacked)} the archive claimed (possible zip bomb)",
+        ), False
+    if res.returncode != 0:
+        if re.search(r"Wrong password|encrypted", res.stdout + res.stderr, re.I):
+            return finding(DANGER, rel, "password-protected archive: can't be scanned", encrypted=True), True
+        return finding(
+            WARN,
+            rel,
+            "archive couldn't be fully extracted (damaged or unsupported); only partly scanned",
+            unscanned=True,
+        ), True
+    return None, True
+
+
+def extract_archives(
+    d: Path, files: list[tuple[str, int]], root: Path, cfg: Config, category: str, *, depth: int = 0
+) -> list[dict[str, Any]]:
     """Extract archives (as the torrent user) so their contents get checked too."""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     sevenz = shutil.which("7z") or shutil.which("7zz")
     extracted_root = d / "extracted"
     max_bytes = int(cfg["MAX_EXTRACT_GB"]) * 1024**3
     for rel, size in files:
-        name = rel.lower()
         ext = ext_of(rel)
-        if kind_of(ext) != "archive" and ext not in UNPACKABLE_IMAGES:
+        if not unpackable(ext) or later_volume(rel.lower()):
             continue
         # Programs are expected inside an OS image, as in a software torrent.
         inner_category = "software" if category == "iso" and ext in UNPACKABLE_IMAGES else category
-        m = re.search(r"\.part(\d+)\.rar$", name)
-        if (m and int(m.group(1)) != 1) or re.search(r"\.(r\d\d|z\d\d)$", name) or (
-                re.search(r"\.\d{3}$", name) and not name.endswith(".001")):
-            continue  # later volume of a multi-part archive
         if not sevenz:
             die("7-Zip isn't installed in the VM, so archives can't be checked; run `safetorrent setup`")
         src = root / rel
         dest = extracted_root / (rel + ".d") if depth == 0 else src.parent / (src.name + ".d")
-        listing = run_step([sevenz, "l", "-slt", NOPASS, "--", str(src)], step_unit("7z", d.name),
-                           *offline_sandbox("1G"), capture_output=True, text=True, errors="replace")
-        text = listing.stdout + listing.stderr
-        if re.search(r"Wrong password|Encrypted = \+|Can not open encrypted", text):
-            out.append(finding(DANGER, rel, "password-protected archive: can't be scanned (a common way to smuggle malware)",
-                               encrypted=True))
+        unpacked, problem = archive_listing(d, sevenz, src, rel, size=size, max_bytes=max_bytes)
+        if problem:
+            out.append(problem)
             continue
-        unpacked = sum(int(n) for n in re.findall(r"^Size = (\d+)", listing.stdout, re.M))
-        free = shutil.disk_usage(QUARANTINE).free
-        if unpacked > min(max_bytes, free * 0.9) or (unpacked > 1024**3 and size and unpacked / size > 1000):
-            out.append(finding(DANGER, rel, f"archive would unpack to {human(unpacked)}: too big to scan safely (possible zip bomb)"))
+        problem, unpacked_ok = unpack_archive(d, sevenz, src, dest, rel, unpacked=unpacked)
+        if problem:
+            out.append(problem)
+        if not unpacked_ok:
             continue
-        # dest is inside extracted/, which the torrent user can write to. Root must never
-        # create it: `install -d -o torrent` follows a planted symlink and hands the
-        # target to the torrent user. Created as that user, a planted link gets it nothing.
-        if dest.is_symlink() or dest.exists():
-            out.append(finding(DANGER, rel, "something was already where this archive unpacks (possible tampering)"))
-            continue
-        run(as_torrent_user(["mkdir", "-p", "--", str(dest)]))
-        if not os.path.realpath(dest).startswith(os.path.realpath(extracted_root) + os.sep):
-            out.append(finding(DANGER, rel, "the folder this archive unpacks into points outside quarantine "
-                                            "(possible tampering)"))
-            continue
-        unit = step_unit("7z", d.name)
-        with disk_guard(unit) as filled_disk:
-            res = run_step([sevenz, "x", "-y", NOPASS, f"-o{dest}", "--", str(src)], unit,
-                           "RuntimeMaxSec=3600", *offline_sandbox("1G", extracted_root),
-                           capture_output=True, text=True, errors="replace")
-        if filled_disk.is_set():
-            shutil.rmtree(dest, ignore_errors=True)  # the unit is stopped: nothing is writing here any more
-            out.append(finding(DANGER, rel, f"unpacking was stopped because it was filling the VM's disk, far past "
-                                            f"the {human(unpacked)} the archive claimed (possible zip bomb)"))
-            continue
-        if res.returncode != 0:
-            if re.search(r"Wrong password|encrypted", res.stdout + res.stderr, re.I):
-                out.append(finding(DANGER, rel, "password-protected archive: can't be scanned", encrypted=True))
-            else:
-                out.append(finding(WARN, rel, "archive couldn't be fully extracted (damaged or unsupported); only partly scanned",
-                                   unscanned=True))
-        inner = walk_files(dest)
-        if inner:
-            out += inspect_unprivileged(dest, inner_category, "", d.name, inner=True, prefix=rel + ".d")
-        if depth < 2:
-            nested = extract_archives(d, inner, dest, cfg, inner_category, depth + 1)
-            for f in nested:
-                f["path"] = str(Path(rel + ".d") / f["path"])
-            out += nested
-        elif any(kind_of(ext_of(p)) == "archive" or ext_of(p) in UNPACKABLE_IMAGES for p, _ in inner):
-            # ClamAV still looks inside these, but nothing checks their names or contents' types.
-            out.append(finding(WARN, rel, "contains archives nested more than 3 deep; those weren't "
-                                          "unpacked, so their file names weren't checked"))
+        out += unpacked_findings(d, dest, rel, cfg, inner_category, depth=depth)
+    return out
+
+
+def unpacked_findings(d: Path, dest: Path, rel: str, cfg: Config, category: str, *, depth: int) -> list[dict[str, Any]]:
+    """Check what an archive unpacked to, and unpack the archives inside it (up to 3 deep)."""
+    out: list[dict[str, Any]] = []
+    inner = walk_files(dest)
+    if inner:
+        out += inspect_unprivileged(dest, category, "", d.name, inner=True, prefix=rel + ".d")
+    if depth < 2:
+        nested = extract_archives(d, inner, dest, cfg, category, depth=depth + 1)
+        for f in nested:
+            f["path"] = str(Path(rel + ".d") / f["path"])
+        out += nested
+    elif any(unpackable(ext_of(p)) for p, _ in inner):
+        # ClamAV still looks inside these, but nothing checks their names or contents' types.
+        out.append(
+            finding(
+                WARN,
+                rel,
+                "contains archives nested more than 3 deep; those weren't "
+                "unpacked, so their file names weren't checked",
+            )
+        )
     return out
 
 
 @contextlib.contextmanager
-def scan_lock(on_wait=None):
+def scan_lock(on_wait: Callable[[], object] | None = None) -> Iterator[None]:
     """One ClamAV at a time: each loads ~1.5 GB of signatures and the VM has 3 GB,
-    so two at once can get one killed for memory."""
+    so two at once can get one killed for memory.
+    """
     with open(SCAN_LOCK, "w") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1339,16 +1769,19 @@ def scan_lock(on_wait=None):
         yield
 
 
-def too_big_for_clamav(d: Path, skipped: list[str]) -> list[dict]:
+def too_big_for_clamav(d: Path, skipped: list[str]) -> list[dict[str, Any]]:
     """Findings for files ClamAV skipped because of its size limits."""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     media = 0
     for rel in skipped:
         if kind_of(ext_of(rel)) in MEDIA_KINDS:
             media += 1  # big videos are normal; sniff() already checked they really are media
         elif not (d / "extracted" / (rel + ".d")).is_dir():  # unpacked: ClamAV scanned what's inside
-            out.append(finding(WARN, rel, "too large for ClamAV to scan; only VirusTotal (if set up) checked it",
-                               unscanned=True))
+            out.append(
+                finding(
+                    WARN, rel, "too large for ClamAV to scan; only VirusTotal (if set up) checked it", unscanned=True
+                )
+            )
     if media:
         out.append(finding(INFO, "", f"{media} media file(s) too large for ClamAV; checked to be real media"))
     return out
@@ -1359,10 +1792,21 @@ def too_big_for_clamav(d: Path, skipped: list[str]) -> list[dict]:
 # and phishing rules for email, which would misfire on text in torrents.
 FANGFRISCH_CONF = Path("/etc/fangfrisch.conf")
 FANGFRISCH_DB = Path("/var/lib/fangfrisch/db.sqlite")
-EXTRA_SIGNATURES = ("badmacro.ndb", "malwarehash.hsb", "hackingteam.hsb", "rogue.hdb", "winnow_malware.hdb",
-                    "winnow_extended_malware.hdb", "winnow_malware_links.ndb", "winnow_extended_malware_links.ndb",
-                    "malware.expert.hdb", "malware.expert.ndb", "malware.expert.ldb", "malware.expert.fp",
-                    "sigwhitelist.ign2")
+EXTRA_SIGNATURES = (
+    "badmacro.ndb",
+    "malwarehash.hsb",
+    "hackingteam.hsb",
+    "rogue.hdb",
+    "winnow_malware.hdb",
+    "winnow_extended_malware.hdb",
+    "winnow_malware_links.ndb",
+    "winnow_extended_malware_links.ndb",
+    "malware.expert.hdb",
+    "malware.expert.ndb",
+    "malware.expert.ldb",
+    "malware.expert.fp",
+    "sigwhitelist.ign2",
+)
 EXTRA_SIGNATURE_PREFIXES = ("Sanesecurity.", "winnow.")
 SANESECURITY_MIRROR = "https://mirror.rollernet.us/sanesecurity/"
 EXTRA_SIGNATURES_MAX_AGE_DAYS = 7
@@ -1370,25 +1814,53 @@ EXTRA_SIGNATURES_MAX_AGE_DAYS = 7
 
 def fangfrisch_conf() -> str:
     """Every Sanesecurity list fangfrisch knows is switched off except EXTRA_SIGNATURES."""
-    every = {"badmacro.ndb": "badmacro", "blurl.ndb": "blurl", "bofhland_cracked_URL.ndb": "bofhland_cracked_url",
-             "bofhland_malware_attach.hdb": "bofhland_malware_attach", "bofhland_malware_URL.ndb": "bofhland_malware_url",
-             "bofhland_phishing_URL.ndb": "bofhland_phishing_url", "foxhole_filename.cdb": "foxhole_filename",
-             "foxhole_generic.cdb": "foxhole_generic", "foxhole_js.cdb": "foxhole_js_cdb", "foxhole_js.ndb": "foxhole_js_ndb",
-             "hackingteam.hsb": "hackingteam", "junk.ndb": "junk", "jurlbl.ndb": "jurlbl", "jurlbla.ndb": "jurlbla",
-             "lott.ndb": "lott", "malware.expert.fp": "malwareexpert_fp", "malware.expert.hdb": "malwareexpert_hdb",
-             "malware.expert.ldb": "malwareexpert_ldb", "malware.expert.ndb": "malwareexpert_ndb",
-             "malwarehash.hsb": "malwarehash", "phish.ndb": "phish", "phishtank.ndb": "phishtank",
-             "porcupine.ndb": "porcupine", "rogue.hdb": "rogue", "scam.ndb": "scam", "shelter.ldb": "shelter",
-             "sigwhitelist.ign2": "sigwhitelist", "spamattach.hdb": "spamattach", "spamimg.hdb": "spamimg",
-             "spear.ndb": "spear", "spearl.ndb": "spearl", "sanesecurity.ftm": "ssftm",
-             "winnow.attachments.hdb": "winnow_attachments", "winnow_bad_cw.hdb": "winnow_bad_cw",
-             "winnow_extended_malware.hdb": "winnow_extended_malware",
-             "winnow_extended_malware_links.ndb": "winnow_extended_malware_links", "winnow_malware.hdb": "winnow_malware",
-             "winnow_malware_links.ndb": "winnow_malware_links",
-             "winnow_phish_complete_url.ndb": "winnow_phish_complete_url", "winnow_spam_complete.ndb": "winnow_spam_complete"}
+    every = {
+        "badmacro.ndb": "badmacro",
+        "blurl.ndb": "blurl",
+        "bofhland_cracked_URL.ndb": "bofhland_cracked_url",
+        "bofhland_malware_attach.hdb": "bofhland_malware_attach",
+        "bofhland_malware_URL.ndb": "bofhland_malware_url",
+        "bofhland_phishing_URL.ndb": "bofhland_phishing_url",
+        "foxhole_filename.cdb": "foxhole_filename",
+        "foxhole_generic.cdb": "foxhole_generic",
+        "foxhole_js.cdb": "foxhole_js_cdb",
+        "foxhole_js.ndb": "foxhole_js_ndb",
+        "hackingteam.hsb": "hackingteam",
+        "junk.ndb": "junk",
+        "jurlbl.ndb": "jurlbl",
+        "jurlbla.ndb": "jurlbla",
+        "lott.ndb": "lott",
+        "malware.expert.fp": "malwareexpert_fp",
+        "malware.expert.hdb": "malwareexpert_hdb",
+        "malware.expert.ldb": "malwareexpert_ldb",
+        "malware.expert.ndb": "malwareexpert_ndb",
+        "malwarehash.hsb": "malwarehash",
+        "phish.ndb": "phish",
+        "phishtank.ndb": "phishtank",
+        "porcupine.ndb": "porcupine",
+        "rogue.hdb": "rogue",
+        "scam.ndb": "scam",
+        "shelter.ldb": "shelter",
+        "sigwhitelist.ign2": "sigwhitelist",
+        "spamattach.hdb": "spamattach",
+        "spamimg.hdb": "spamimg",
+        "spear.ndb": "spear",
+        "spearl.ndb": "spearl",
+        "sanesecurity.ftm": "ssftm",
+        "winnow.attachments.hdb": "winnow_attachments",
+        "winnow_bad_cw.hdb": "winnow_bad_cw",
+        "winnow_extended_malware.hdb": "winnow_extended_malware",
+        "winnow_extended_malware_links.ndb": "winnow_extended_malware_links",
+        "winnow_malware.hdb": "winnow_malware",
+        "winnow_malware_links.ndb": "winnow_malware_links",
+        "winnow_phish_complete_url.ndb": "winnow_phish_complete_url",
+        "winnow_spam_complete.ndb": "winnow_spam_complete",
+    }
     off = "".join(f"url_{key} =\n" for name, key in every.items() if name not in EXTRA_SIGNATURES)
-    return (f"[DEFAULT]\ndb_url = sqlite:///{FANGFRISCH_DB}\nlocal_directory = {CLAMAV_DB}\n\n"
-            f"[sanesecurity]\nenabled = yes\nprefix = {SANESECURITY_MIRROR}\n{off}")
+    return (
+        f"[DEFAULT]\ndb_url = sqlite:///{FANGFRISCH_DB}\nlocal_directory = {CLAMAV_DB}\n\n"
+        f"[sanesecurity]\nenabled = yes\nprefix = {SANESECURITY_MIRROR}\n{off}"
+    )
 
 
 def update_extra_signatures() -> str | None:
@@ -1398,7 +1870,10 @@ def update_extra_signatures() -> str | None:
         os.chmod(FANGFRISCH_CONF, 0o644)
     run(["install", "-d", "-o", "clamav", "-g", "clamav", "-m", "770", str(FANGFRISCH_DB.parent)])
     if not FANGFRISCH_DB.exists():
-        run(["runuser", "-u", "clamav", "--", "fangfrisch", "--conf", str(FANGFRISCH_CONF), "initdb"], capture_output=True)
+        run(
+            ["runuser", "-u", "clamav", "--", "fangfrisch", "--conf", str(FANGFRISCH_CONF), "initdb"],
+            capture_output=True,
+        )
     run(["systemctl", "enable", "--now", "fangfrisch.timer"], capture_output=True)
     res = run(["systemctl", "start", "fangfrisch.service"], capture_output=True, text=True)
     if res.returncode != 0 or not (CLAMAV_DB / "badmacro.ndb").exists():
@@ -1406,7 +1881,8 @@ def update_extra_signatures() -> str | None:
     return None
 
 
-def extra_signatures_check() -> tuple:
+def extra_signatures_check() -> tuple[Any, ...]:
+    """Return the health check for the extra ClamAV signatures as (state, title, detail, fix)."""
     sigs = CLAMAV_DB / "badmacro.ndb"
     if not sigs.exists():
         return "warn", "Extra virus signatures aren't downloaded yet", "Update downloads Sanesecurity's", "update"
@@ -1416,93 +1892,165 @@ def extra_signatures_check() -> tuple:
     return "ok", "Extra virus signatures are current", "Sanesecurity's malware lists"
 
 
-def clamav_scan(d: Path, on_wait=None, flagged: frozenset = frozenset()) -> list[dict]:
-    """flagged: paths already reported as password-protected, so they aren't reported twice."""
+def clamav_scan(
+    d: Path, on_wait: Callable[[], object] | None = None, flagged: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
+    """Scan the download with ClamAV, offline, and fail closed if any file went unscanned.
+
+    flagged: paths already reported as password-protected, so they aren't reported twice.
+    """
     daily = sorted(CLAMAV_DB.glob("daily.c[lv]d"))
     if not daily:
         die("the virus database hasn't downloaded yet; run `safetorrent update` and try again")
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     age_days = (time.time() - daily[0].stat().st_mtime) / 86400
     if age_days > 3:
         out.append(finding(WARN, "", f"virus definitions are {age_days:.0f} days old; run `safetorrent update`"))
     if sys.stdout.isatty():
         print("Scanning with ClamAV (loading signatures takes ~30s)…", flush=True)
     roots = [p for p in (d / "files", d / "extracted") if p.exists()]
-    # No -i: ClamAV prints a line for every file it looked at, so every file can be
-    # accounted for. A file it couldn't open just goes missing from the output.
-    cmd = [
+    with scan_lock(on_wait):
+        res = run_step(
+            clamav_cmd(roots),
+            step_unit("clamav", d.name),
+            *offline_sandbox("2G"),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    parsed = parse_clamav_output(res.stdout, d, flagged)
+    out += parsed.findings
+    out += too_big_for_clamav(d, parsed.skipped)
+    out += unscanned_files(roots, parsed.reported)
+    problem = clamav_unfinished(res, parsed)
+    if problem:
+        out.append(problem)
+    return out
+
+
+def clamav_cmd(roots: list[Path]) -> list[str]:
+    """Return the clamscan command line for the download's folders."""
+    return [
         # --allmatch: ClamAV stops at a file's first match, and an extra (Sanesecurity) hash can
         # match before ClamAV's own signature, hiding it. Every match is reported instead.
-        "clamscan", "-r", "--no-summary", "--stdout", "--scan-archive=yes", "--allmatch",
-        "--max-filesize=500M", "--max-scansize=2000M", "--alert-exceeds-max=yes",
+        "clamscan",
+        "-r",
+        "--no-summary",
+        "--stdout",
+        "--scan-archive=yes",
+        "--allmatch",
+        "--max-filesize=500M",
+        "--max-scansize=2000M",
+        "--alert-exceeds-max=yes",
         # 7z only checks files with an archive extension, 3 levels deep. ClamAV also catches a
         # locked zip renamed to .dat or nested deeper. Encrypted PDFs and Office files are common
         # and harmless, so those aren't flagged.
-        "--alert-encrypted-archive=yes", "--alert-encrypted-doc=no",
+        "--alert-encrypted-archive=yes",
+        "--alert-encrypted-doc=no",
         *map(str, roots),
     ]
-    with scan_lock(on_wait):
-        res = run_step(cmd, step_unit("clamav", d.name), *offline_sandbox("2G"),
-                       capture_output=True, text=True, errors="replace")
-    skipped: list[str] = []
-    detected = False
-    reported: collections.Counter[str] = collections.Counter()
-    unexpected: list[str] = []
-    for line in res.stdout.splitlines():
+
+
+class ClamavOutput:
+    """What clamscan's per-file output says.
+
+    A plain class, not a dataclass: host/ loads this file without registering it in
+    sys.modules, and dataclasses need that to resolve postponed annotations.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing reported."""
+        self.findings: list[dict[str, Any]] = []
+        self.skipped: list[str] = []  # over ClamAV's size limits
+        self.detected = False
+        self.reported: collections.Counter[str] = collections.Counter()
+        self.unexpected: list[str] = []
+
+
+def parse_clamav_output(stdout: str, d: Path, flagged: frozenset[str]) -> ClamavOutput:
+    """Turn clamscan's per-file lines into findings, counting every file it reported."""
+    o = ClamavOutput()
+    for line in stdout.splitlines():
         # The path comes first and can itself contain ": ", so match the status at the end.
         m = re.match(r"^(.*): (OK|Empty file|Symbolic link|(.+) FOUND)$", line)
         if not m:
             # A size-limit alert is followed by "<path>: Virus(es) detected ERROR".
             alert = re.match(r"^(.*): Virus\(es\) detected ERROR$", line)
-            if line.strip() and not (alert and reported[alert.group(1)]):
-                unexpected.append(line)  # e.g. "<path>: Access denied"
+            if line.strip() and not (alert and o.reported[alert.group(1)]):
+                o.unexpected.append(line)  # e.g. "<path>: Access denied"
             continue
         if m.group(2) == "Symbolic link":
             continue  # never scanned and not counted as a file; see walk_files
-        reported[m.group(1)] += 1
+        o.reported[m.group(1)] += 1
         if not m.group(3):
             continue
         rel = os.path.relpath(m.group(1), d)
         rel = rel.split("/", 1)[1] if "/" in rel else rel  # drop files/ or extracted/
         if m.group(3).startswith("Heuristics.Limits.Exceeded"):
-            skipped.append(rel)
-        elif m.group(3).startswith("Heuristics.Encrypted"):
-            detected = True  # it's an alert, so exit code 1 still means the scan finished
-            if rel not in flagged:
-                out.append(finding(DANGER, rel, "password-protected archive (or one inside it): can't be "
-                                                "scanned (a common way to smuggle malware)", encrypted=True))
-        else:
-            detected = True
-            if m.group(3).startswith(EXTRA_SIGNATURE_PREFIXES):  # good, but less vetted than ClamAV's own
-                out.append(finding(DANGER, rel, f"flagged by Sanesecurity's extra ClamAV signatures ({m.group(3)})"))
-            else:
-                out.append(finding(INFECTED, rel, f"ClamAV detected {m.group(3)}"))
+            o.skipped.append(rel)
+            continue
+        o.detected = True  # an encrypted-archive alert too: exit code 1 still means the scan finished
+        found = clamav_finding(rel, m.group(3), flagged)
+        if found:
+            o.findings.append(found)
     # Where ClamAV's own signatures identified a file, the extra lists' hits on it add nothing.
-    identified = {f["path"] for f in out if f["level"] == INFECTED}
-    out = [f for f in out if not (f["level"] == DANGER and f["path"] in identified and "Sanesecurity" in f["msg"])]
-    out += too_big_for_clamav(d, skipped)
+    identified = {f["path"] for f in o.findings if f["level"] == INFECTED}
+    o.findings = [
+        f for f in o.findings if not (f["level"] == DANGER and f["path"] in identified and "Sanesecurity" in f["msg"])
+    ]
+    return o
+
+
+def clamav_finding(rel: str, signature: str, flagged: frozenset[str]) -> dict[str, Any] | None:
+    """Return the finding for one ClamAV detection (None for a locked archive already reported)."""
+    if signature.startswith("Heuristics.Encrypted"):
+        if rel in flagged:
+            return None
+        return finding(
+            DANGER,
+            rel,
+            "password-protected archive (or one inside it): can't be scanned (a common way to smuggle malware)",
+            encrypted=True,
+        )
+    if signature.startswith(EXTRA_SIGNATURE_PREFIXES):  # good, but less vetted than ClamAV's own
+        return finding(DANGER, rel, f"flagged by Sanesecurity's extra ClamAV signatures ({signature})")
+    return finding(INFECTED, rel, f"ClamAV detected {signature}")
+
+
+def unscanned_files(roots: list[Path], reported: collections.Counter[str]) -> list[dict[str, Any]]:
+    """Return a finding for every regular file ClamAV didn't report exactly once (so wasn't scanned)."""
+    out: list[dict[str, Any]] = []
     # Every regular file must show up exactly once. One that doesn't wasn't scanned
     # (unreadable, swapped out mid-scan, or a name the output can't represent).
     for root in roots:
         for rel, _size in walk_files(root):
             # Match the lossy decoding of ClamAV's output for names that aren't UTF-8.
-            shown = str(root / rel).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-            if reported[shown] > 0:
-                reported[shown] -= 1
+            as_reported = str(root / rel).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+            if reported[as_reported] > 0:
+                reported[as_reported] -= 1
             else:
                 out.append(finding(DANGER, rel, "wasn't virus-scanned (ClamAV couldn't read it)"))
+    return out
+
+
+def clamav_unfinished(res: subprocess.CompletedProcess[Any], parsed: ClamavOutput) -> dict[str, Any] | None:
+    """Return a finding if clamscan didn't finish its scan, else None."""
     # 0 = clean, 1 = detections. ClamAV counts a size-limit alert as an error (2), so
     # 2 is fine only when every error was one of those. Anything else (a crash, an
     # out-of-memory kill, a missing binary) means the scan didn't happen: fail closed.
     errors = [ln for ln in res.stderr.splitlines() if ln.strip() and "LibClamAV Warning" not in ln]
-    errors += [ln for ln in unexpected if "LibClamAV Warning" not in ln]
-    finished = (res.returncode == 0 or (res.returncode == 1 and (detected or skipped))
-                or (res.returncode == 2 and skipped and not errors))
-    if not finished:
-        why = (errors or ["no details; often a file it couldn't read"])[-1]
-        out.append(finding(DANGER, "", f"ClamAV didn't finish (exit code {res.returncode}: {why}); "
-                                       "the virus scan is incomplete"))
-    return out
+    errors += [ln for ln in parsed.unexpected if "LibClamAV Warning" not in ln]
+    finished = (
+        res.returncode == 0
+        or (res.returncode == 1 and (parsed.detected or parsed.skipped))
+        or (res.returncode == 2 and parsed.skipped and not errors)
+    )
+    if finished:
+        return None
+    why = (errors or ["no details; often a file it couldn't read"])[-1]
+    return finding(
+        DANGER, "", f"ClamAV didn't finish (exit code {res.returncode}: {why}); the virus scan is incomplete"
+    )
 
 
 # ---------------------------------------------------------------- YARA
@@ -1537,11 +2085,24 @@ def update_yara_rules() -> str | None:
         (work / "rules.yar").write_bytes(source)
         os.chmod(work / "rules.yar", 0o644)
         shutil.chown(work, TORRENT_USER, TORRENT_USER)
-        res = run_step(["/usr/bin/python3", "-I", "-c", "import sys, yara; yara.compile(filepath=sys.argv[1]).save(sys.argv[2])",
-                        str(work / "rules.yar"), str(work / "rules.yarc")], step_unit("yarac"),
-                       *offline_sandbox("2G", work), capture_output=True, text=True, errors="replace")
+        res = run_step(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                "import sys, yara; yara.compile(filepath=sys.argv[1]).save(sys.argv[2])",
+                str(work / "rules.yar"),
+                str(work / "rules.yarc"),
+            ],
+            step_unit("yarac"),
+            *offline_sandbox("2G", work),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
         if res.returncode != 0:
-            return "the YARA rules didn't compile: " + (res.stderr.strip().splitlines() or ["no details"])[-1]
+            why: str = (res.stderr.strip().splitlines() or ["no details"])[-1]
+            return "the YARA rules didn't compile: " + why
         with open_nofollow(work / "rules.yarc") as fh:
             compiled = fh.read()
         YARA_DIR.mkdir(mode=0o755, exist_ok=True)
@@ -1555,7 +2116,8 @@ def update_yara_rules() -> str | None:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def yara_check() -> tuple:
+def yara_check() -> tuple[Any, ...]:
+    """Return the health check for the YARA rules as (state, title, detail, fix)."""
     if not YARA_RULES.exists():
         return "warn", "YARA rules aren't downloaded yet", "Update downloads them", "update"
     age = (time.time() - YARA_RULES.stat().st_mtime) / 86400
@@ -1575,7 +2137,8 @@ MAX_JSON_BYTES = 64 * 1024**2
 MAX_TORRENT_BYTES = 64 * 1024**2
 
 
-def cmd_parse_torrent(args, _cfg) -> int:
+def cmd_parse_torrent(args: argparse.Namespace, _cfg: Config) -> int:
+    """Parse a .torrent (as the torrent user) and print it as JSON."""
     with open_nofollow(Path(args.file)) as fh:
         data = fh.read(MAX_TORRENT_BYTES + 1)
     if len(data) > MAX_TORRENT_BYTES:
@@ -1586,12 +2149,19 @@ def cmd_parse_torrent(args, _cfg) -> int:
     except ValueError as e:
         print(json.dumps({"error": str(e)}))
         return 0
-    print(json.dumps({**info, "files": [[p, s] for p, s in info["files"]],
-                      "category": detect_category(info["files"], info["name"])}))
+    print(
+        json.dumps(
+            {
+                **info,
+                "files": [[p, s] for p, s in info["files"]],
+                "category": detect_category(info["files"], info["name"]),
+            }
+        )
+    )
     return 0
 
 
-def cmd_inspect(args, _cfg) -> int:
+def cmd_inspect(args: argparse.Namespace, _cfg: Config) -> int:
     """Name and content-type rules for every file under root (heads read as this user)."""
     root = Path(args.root)
     files = walk_files(root)
@@ -1606,10 +2176,17 @@ def cmd_inspect(args, _cfg) -> int:
     return 0
 
 
-def unprivileged(sub: list[str], kind: str, item_id: str = "") -> dict:
+def unprivileged(sub: list[str], kind: str, item_id: str = "") -> dict[str, Any]:
     """Run one of the parsing steps above as the torrent user; its JSON answer."""
-    res = run_step(["/usr/bin/python3", "-I", str(AGENT), *sub], step_unit(kind, item_id), "RuntimeMaxSec=600",
-                   *offline_sandbox("1G"), capture_output=True, text=True, errors="replace")
+    res = run_step(
+        ["/usr/bin/python3", "-I", str(AGENT), *sub],
+        step_unit(kind, item_id),
+        "RuntimeMaxSec=600",
+        *offline_sandbox("1G"),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
     lines = (res.stdout or "").strip().splitlines()
     if res.returncode != 0 or not lines or len(res.stdout) > MAX_JSON_BYTES:
         why = ((res.stderr or "").strip().splitlines() or [f"exit code {res.returncode}"])[-1][:200]
@@ -1623,39 +2200,54 @@ def unprivileged(sub: list[str], kind: str, item_id: str = "") -> dict:
     return out
 
 
-def checked_findings(value) -> list[dict]:
+def checked_findings(value: object) -> list[dict[str, Any]]:
+    """Return findings from the unprivileged helper after checking their shape; raises ValueError."""
     if not isinstance(value, list):
         raise ValueError("findings aren't a list")
     out = []
     for f in value:
-        if not (isinstance(f, dict) and type(f.get("level")) is int and INFO <= f["level"] <= INFECTED
-                and isinstance(f.get("path"), str) and isinstance(f.get("msg"), str)
-                and set(f) - {"level", "path", "msg"} <= FINDING_FLAGS
-                and all(f[k] is True for k in set(f) & FINDING_FLAGS)):
+        if not (
+            isinstance(f, dict)
+            and type(f.get("level")) is int
+            and INFO <= f["level"] <= INFECTED
+            and isinstance(f.get("path"), str)
+            and isinstance(f.get("msg"), str)
+            and set(f) - {"level", "path", "msg"} <= FINDING_FLAGS
+            and all(f[k] is True for k in set(f) & FINDING_FLAGS)
+        ):
             raise ValueError("a finding has the wrong shape")
         out.append(f)
     return out
 
 
-def checked_torrent(value: dict) -> dict:
+def checked_torrent(value: dict[str, Any]) -> dict[str, Any]:
+    """Return parsed torrent data from the unprivileged helper after checking its shape; raises ValueError."""
     files = value.get("files")
-    ok = (isinstance(value.get("name"), str) and isinstance(value.get("infohash"), str)
-          and re.fullmatch(r"[0-9a-f]{40}", value["infohash"]) is not None
-          and isinstance(value.get("category"), str) and value["category"] in ("media", "software", "docs", "iso")
-          and isinstance(value.get("private"), bool) and isinstance(files, list)
-          and all(isinstance(f, list) and len(f) == 2 and isinstance(f[0], str) and type(f[1]) is int and f[1] >= 0
-                  for f in files)
-          and type(value.get("total")) is int and value["total"] == sum(f[1] for f in files))
+    ok = (
+        isinstance(value.get("name"), str)
+        and isinstance(value.get("infohash"), str)
+        and re.fullmatch(r"[0-9a-f]{40}", value["infohash"]) is not None
+        and isinstance(value.get("category"), str)
+        and value["category"] in ("media", "software", "docs", "iso")
+        and isinstance(value.get("private"), bool)
+        and isinstance(files, list)
+        and all(
+            isinstance(f, list) and len(f) == 2 and isinstance(f[0], str) and type(f[1]) is int and f[1] >= 0
+            for f in files
+        )
+        and type(value.get("total")) is int
+        and value["total"] == sum(f[1] for f in files)
+    )
     if not ok or not isinstance(files, list):
         raise ValueError("not a valid .torrent file (the parser's answer has the wrong shape)")
     return {**value, "files": [(p, sz) for p, sz in files]}
 
 
-def parse_torrent_unprivileged(data: bytes, item_hint: str = "") -> dict:
+def parse_torrent_unprivileged(data: bytes, item_hint: str = "") -> dict[str, Any]:
     """parse_torrent(), as the torrent user, on a root-written copy it can only read."""
     work = Path(tempfile.mkdtemp(prefix="parse-", dir=STATE_DIR))
     try:
-        os.chmod(work, 0o755)
+        os.chmod(work, 0o755)  # noqa: S103 - a directory the torrent user may read, not write
         src = work / "source.torrent"
         src.write_bytes(data)
         os.chmod(src, 0o644)
@@ -1667,21 +2259,30 @@ def parse_torrent_unprivileged(data: bytes, item_hint: str = "") -> dict:
     return checked_torrent(out)
 
 
-def inspect_unprivileged(root: Path, category: str, name: str, item_id: str, inner: bool = False,
-                         prefix: str = "") -> list[dict]:
+def inspect_unprivileged(
+    root: Path, category: str, name: str, item_id: str, *, inner: bool = False, prefix: str = ""
+) -> list[dict[str, Any]]:
+    """Run the content checks on a folder as the torrent user and return their findings."""
     if not walk_files(root):  # nothing to read: the name rules alone (no content to parse)
         return check_names([], category, name, inner=inner)
-    sub = ["inspect", f"--root={root}", f"--category={category}", f"--name={name}",
-           *(["--inner"] if inner else []), *([f"--prefix={prefix}"] if prefix else [])]
+    sub = [
+        "inspect",
+        f"--root={root}",
+        f"--category={category}",
+        f"--name={name}",
+        *(["--inner"] if inner else []),
+        *([f"--prefix={prefix}"] if prefix else []),
+    ]
     try:
         return checked_findings(unprivileged(sub, "inspect", item_id).get("findings"))
     except ValueError as e:
         return [finding(DANGER, prefix, f"couldn't check file names and types ({e})", unscanned=True)]
 
 
-def cmd_yara_scan(args, _cfg) -> int:
+def cmd_yara_scan(args: argparse.Namespace, _cfg: Config) -> int:
     """Runs as the torrent user, offline (see yara_scan): one JSON line per file a rule matched."""
     import yara  # only installed in the VM
+
     rules = yara.load(args.rules)
     for root in map(Path, args.roots):
         for rel, size in walk_files(root):
@@ -1694,19 +2295,35 @@ def cmd_yara_scan(args, _cfg) -> int:
                 print(json.dumps({"path": path, "error": str(e)}), flush=True)
                 continue
             if matches:
-                print(json.dumps({"path": path, "rules": [{"rule": m.rule, "description": str(m.meta.get("description", ""))}
-                                                          for m in matches]}), flush=True)
+                print(
+                    json.dumps(
+                        {
+                            "path": path,
+                            "rules": [
+                                {"rule": m.rule, "description": str(m.meta.get("description", ""))} for m in matches
+                            ],
+                        }
+                    ),
+                    flush=True,
+                )
     return 0
 
 
-def yara_scan(d: Path) -> list[dict]:
+def yara_scan(d: Path) -> list[dict[str, Any]]:
+    """Scan the download's files with the YARA rules, as the torrent user."""
     if not YARA_RULES.exists():
         return [finding(INFO, "", "YARA check skipped: its rules aren't downloaded yet (`safetorrent update`)")]
     roots = [str(p) for p in (d / "files", d / "extracted") if p.exists()]
-    res = run_step(["/usr/bin/python3", "-I", str(AGENT), "yara-scan", str(YARA_RULES), *roots],
-                   step_unit("yara", d.name), "RuntimeMaxSec=3600", *offline_sandbox("2G"),
-                   capture_output=True, text=True, errors="replace")
-    out: list[dict] = []
+    res = run_step(
+        ["/usr/bin/python3", "-I", str(AGENT), "yara-scan", str(YARA_RULES), *roots],
+        step_unit("yara", d.name),
+        "RuntimeMaxSec=3600",
+        *offline_sandbox("2G"),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    out: list[dict[str, Any]] = []
     for line in res.stdout.splitlines():
         try:
             hit = json.loads(line)
@@ -1717,50 +2334,72 @@ def yara_scan(d: Path) -> list[dict]:
             out.append(finding(WARN, rel, f"YARA couldn't check it ({hit['error']})"))
             continue
         names = [r["rule"] + (f" ({r['description']})" if r.get("description") else "") for r in hit.get("rules", [])]
-        out.append(finding(DANGER, rel, "matches YARA malware rule " + "; ".join(names[:3])
-                           + (f" and {len(names) - 3} more" if len(names) > 3 else "")))
+        out.append(
+            finding(
+                DANGER,
+                rel,
+                "matches YARA malware rule "
+                + "; ".join(names[:3])
+                + (f" and {len(names) - 3} more" if len(names) > 3 else ""),
+            )
+        )
     if res.returncode != 0:
-        out.append(finding(WARN, "", "the YARA check didn't finish: "
-                           + (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1]))
+        out.append(
+            finding(
+                WARN,
+                "",
+                "the YARA check didn't finish: "
+                + (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1],
+            )
+        )
     return out
 
 
 # ---------------------------------------------------------------- VirusTotal
 
-VT_TOO_NEW_DAYS = 7     # antivirus engines usually need days to catch up with a new sample
-VT_TOO_OLD_DAYS = 365   # "0 detections" from a scan this old says little about today's signatures
+VT_TOO_NEW_DAYS = 7  # antivirus engines usually need days to catch up with a new sample
+VT_TOO_OLD_DAYS = 365  # "0 detections" from a scan this old says little about today's signatures
 
 
 VT_STATUSES = ("found", "unknown", "badkey", "ratelimit", "error")
 
 
-def vt_answer(results: dict, sha: str) -> tuple[str, dict | None, dict]:
+def vt_answer(results: dict[str, Any], sha: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     """(status, detection stats, {"first_seen", "last_analysis"}) from what the Mac looked up.
-    Anything missing or malformed counts as a failed lookup, which never vouches for a file."""
+    Anything missing or malformed counts as a failed lookup, which never vouches for a file.
+    """
     ans = results.get(sha)
     if not (isinstance(ans, list) and len(ans) == 3 and ans[0] in VT_STATUSES):
         return "error", None, {}
     status, stats, dates = ans
     if status == "found" and not (isinstance(stats, dict) and all(isinstance(v, int) for v in stats.values())):
         return "error", None, {}
-    dates = {k: v for k, v in (dates if isinstance(dates, dict) else {}).items()
-             if k in ("first_seen", "last_analysis") and isinstance(v, (int, float))}
+    dates = {
+        k: v
+        for k, v in (dates if isinstance(dates, dict) else {}).items()
+        if k in ("first_seen", "last_analysis") and isinstance(v, (int, float))
+    }
     return status, stats if status == "found" else None, dates
 
 
-def vt_freshness(kind: str, dates: dict) -> str | None:
+def vt_freshness(kind: str, dates: dict[str, Any]) -> str | None:
     """Why a program's clean VirusTotal result can't vouch for it, if it can't."""
     if kind != "exec":
         return None
 
     def days(t: int) -> float:
         return (time.time() - t) / 86400
+
     if "first_seen" in dates and days(dates["first_seen"]) < VT_TOO_NEW_DAYS:
-        return (f"VirusTotal first saw this program {days(dates['first_seen']):.0f} day(s) ago; too new for "
-                "antivirus engines to have caught up, so no real second opinion")
+        return (
+            f"VirusTotal first saw this program {days(dates['first_seen']):.0f} day(s) ago; too new for "
+            "antivirus engines to have caught up, so no real second opinion"
+        )
     if "last_analysis" in dates and days(dates["last_analysis"]) > VT_TOO_OLD_DAYS:
-        return (f"VirusTotal's clean result is {days(dates['last_analysis']) / 365:.1f} years old; today's "
-                "engines haven't looked at it")
+        return (
+            f"VirusTotal's clean result is {days(dates['last_analysis']) / 365:.1f} years old; today's "
+            "engines haven't looked at it"
+        )
     return None
 
 
@@ -1790,77 +2429,122 @@ def vt_candidates(d: Path) -> list[tuple[int, str, Path, str]]:
     return sorted(candidates)
 
 
-def vt_wanted(d: Path, cfg: dict) -> list[str]:
+def vt_wanted(d: Path, cfg: Config) -> list[str]:
     """The SHA-256s the Mac should look up on VirusTotal, riskiest first."""
     out: list[str] = []
-    for _r, _rel, path, _kind in vt_candidates(d)[:int(cfg["VT_MAX_LOOKUPS"])]:
+    for _r, _rel, path, _kind in vt_candidates(d)[: int(cfg["VT_MAX_LOOKUPS"])]:
         sha = sha256_file(path)
         if sha not in out:
             out.append(sha)
     return out
 
 
-def vt_pending(d: Path) -> list[dict]:
+def vt_pending(d: Path) -> list[dict[str, Any]]:
     """Stand-ins until the Mac has done the lookups (K-1: the key never enters the VM)."""
-    return [finding(WARN, rel, "not looked up on VirusTotal yet (the Mac does that before copying)",
-                    unvouched=True, vt_pending=True)
-            for _r, rel, _p, kind in vt_candidates(d) if kind == "exec"]
+    return [
+        finding(
+            WARN,
+            rel,
+            "not looked up on VirusTotal yet (the Mac does that before copying)",
+            unvouched=True,
+            vt_pending=True,
+        )
+        for _r, rel, _p, kind in vt_candidates(d)
+        if kind == "exec"
+    ]
 
 
-def virustotal(d: Path, cfg: dict, category: str, results: dict, nokey: bool) -> list[dict]:
+def virustotal(d: Path, cfg: Config, category: str, results: dict[str, Any], nokey: bool) -> list[dict[str, Any]]:
+    """Turn the Mac's VirusTotal answers into findings for the download's programs."""
     candidates = vt_candidates(d)
     if nokey:
-        # Nothing else gives a second opinion on a program, so none is vouched for
-        # (hashlookup_vouch() may still recognise some as published software).
-        return [finding(INFO, "", "VirusTotal check skipped (no VT_API_KEY in the Mac's ~/.config/safetorrent/config)")] + [
-            finding(WARN, rel, "no second opinion on this program: VirusTotal isn't set up", unvouched=True)
-            for _r, rel, _p, kind in candidates if kind == "exec"]
+        return vt_not_set_up(candidates)
     if not candidates:
         return []
     limit = int(cfg["VT_MAX_LOOKUPS"])
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     if len(candidates) > limit:
-        out.append(finding(WARN if category == "software" else INFO, "",
-                           f"only the {limit} riskiest of {len(candidates)} files were checked on VirusTotal (VT_MAX_LOOKUPS)"))
-        out += [finding(WARN, rel, "not looked up on VirusTotal (past VT_MAX_LOOKUPS), so no second opinion",
-                        unvouched=True) for _r, rel, _p, kind in candidates[limit:] if kind == "exec"]
-    seen: dict[str, tuple[str, dict | None, dict]] = {}
-    clean = unknown_other = 0
-    todo = candidates[:limit]
-    for _r, rel, path, kind in todo:
+        out += vt_over_limit(candidates, limit, category)
+    seen: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any]]] = {}
+    tally = {"clean": 0, "unknown_other": 0}
+    for _r, rel, path, kind in candidates[:limit]:
         sha = sha256_file(path)
         if sha not in seen:
             seen[sha] = vt_answer(results, sha)
         status, stats, dates = seen[sha]
         if status == "badkey":
-            return out + [finding(WARN, "", "VirusTotal rejected the API key; check VT_API_KEY")]
-        if status in ("error", "ratelimit"):
-            out.append(finding(WARN, rel, "VirusTotal lookup failed (network or rate limit)"))
-        elif status == "unknown":
-            if kind == "exec":
-                out.append(finding(WARN, rel, "program never seen by VirusTotal: new or rare, so no second opinion",
-                                   unvouched=True))
-            elif kind != "media":  # a video nobody else has is normal
-                unknown_other += 1
-        else:
-            stats = stats or {}
-            bad, sus = stats.get("malicious", 0), stats.get("suspicious", 0)
-            engines = sum(stats.values())
-            if bad >= 3:
-                out.append(finding(INFECTED, rel, f"flagged as malicious by {bad}/{engines} antivirus engines on VirusTotal"))
-            elif bad >= 1:
-                out.append(finding(DANGER, rel, f"flagged by {bad}/{engines} engines on VirusTotal (could be a false positive; be careful)"))
-            elif sus >= 2:
-                out.append(finding(WARN, rel, f"{sus} engines on VirusTotal call it suspicious"))
-            elif vt_freshness(kind, dates):
-                out.append(finding(WARN, rel, str(vt_freshness(kind, dates)), unvouched=True))
-            else:
-                clean += 1
-    if clean:
-        out.append(finding(INFO, "", f"{clean} file(s) known to VirusTotal with zero detections"))
-    if unknown_other:
-        out.append(finding(INFO, "", f"{unknown_other} archive/document file(s) not yet seen by VirusTotal"))
+            return [*out, finding(WARN, "", "VirusTotal rejected the API key; check VT_API_KEY")]
+        found, counted = vt_finding(rel, kind, status, stats, dates)
+        if found:
+            out.append(found)
+        if counted:
+            tally[counted] += 1
+    return out + vt_tally(tally)
+
+
+def vt_tally(tally: dict[str, int]) -> list[dict[str, Any]]:
+    """Summary findings for the files VirusTotal had nothing to say about."""
+    out: list[dict[str, Any]] = []
+    if tally["clean"]:
+        out.append(finding(INFO, "", f"{tally['clean']} file(s) known to VirusTotal with zero detections"))
+    if tally["unknown_other"]:
+        out.append(finding(INFO, "", f"{tally['unknown_other']} archive/document file(s) not yet seen by VirusTotal"))
     return out
+
+
+def vt_not_set_up(candidates: list[Any]) -> list[dict[str, Any]]:
+    """Findings when the Mac has no VirusTotal key: no program gets a second opinion."""
+    # Nothing else gives a second opinion on a program, so none is vouched for
+    # (hashlookup_vouch() may still recognise some as published software).
+    return [finding(INFO, "", "VirusTotal check skipped (no VT_API_KEY in the Mac's ~/.config/safetorrent/config)")] + [
+        finding(WARN, rel, "no second opinion on this program: VirusTotal isn't set up", unvouched=True)
+        for _r, rel, _p, kind in candidates
+        if kind == "exec"
+    ]
+
+
+def vt_over_limit(candidates: list[Any], limit: int, category: str) -> list[dict[str, Any]]:
+    """Findings for a download with more files than VT_MAX_LOOKUPS allows looking up."""
+    return [
+        finding(
+            WARN if category == "software" else INFO,
+            "",
+            f"only the {limit} riskiest of {len(candidates)} files were checked on VirusTotal (VT_MAX_LOOKUPS)",
+        ),
+        *(
+            finding(
+                WARN, rel, "not looked up on VirusTotal (past VT_MAX_LOOKUPS), so no second opinion", unvouched=True
+            )
+            for _r, rel, _p, kind in candidates[limit:]
+            if kind == "exec"
+        ),
+    ]
+
+
+def vt_finding(  # noqa: PLR0911 - one return per verdict
+    rel: str, kind: str, status: str, stats: dict[str, Any] | None, dates: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return the finding for one VirusTotal answer, or which tally it counts towards instead."""
+    if status in ("error", "ratelimit"):
+        return finding(WARN, rel, "VirusTotal lookup failed (network or rate limit)"), None
+    if status == "unknown":
+        if kind == "exec":
+            msg = "program never seen by VirusTotal: new or rare, so no second opinion"
+            return finding(WARN, rel, msg, unvouched=True), None
+        return None, (None if kind == "media" else "unknown_other")  # a video nobody else has is normal
+    stats = stats or {}
+    bad, sus = stats.get("malicious", 0), stats.get("suspicious", 0)
+    engines = sum(stats.values())
+    if bad >= 3:
+        return finding(INFECTED, rel, f"flagged as malicious by {bad}/{engines} antivirus engines on VirusTotal"), None
+    if bad >= 1:
+        msg = f"flagged by {bad}/{engines} engines on VirusTotal (could be a false positive; be careful)"
+        return finding(DANGER, rel, msg), None
+    if sus >= 2:
+        return finding(WARN, rel, f"{sus} engines on VirusTotal call it suspicious"), None
+    if vt_freshness(kind, dates):
+        return finding(WARN, rel, str(vt_freshness(kind, dates)), unvouched=True), None
+    return None, "clean"
 
 
 HASHLOOKUP_URL = "https://hashlookup.circl.lu/bulk/sha1"
@@ -1868,23 +2552,25 @@ HASHLOOKUP_BATCH = 100
 
 
 def sha1_file(path: Path) -> str:
-    h = hashlib.sha1()
+    """Return a file's SHA-1, the key CIRCL hashlookup uses."""
+    h = hashlib.sha1(usedforsecurity=False)  # CIRCL hashlookup is keyed by SHA-1
     with open_nofollow(path) as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def hashlookup(sha1s: list[str]) -> dict[str, dict] | None:
+def hashlookup(sha1s: list[str]) -> dict[str, dict[str, Any]] | None:
     """CIRCL hashlookup's records for the hashes it knows (SHA-1, upper case), or None if
     it couldn't be reached. It indexes NSRL (the US government's library of published
-    software) and Linux distributions, and notes files known to be malicious."""
-    known: dict[str, dict] = {}
+    software) and Linux distributions, and notes files known to be malicious.
+    """
+    known: dict[str, dict[str, Any]] = {}
     for i in range(0, len(sha1s), HASHLOOKUP_BATCH):
-        body = json.dumps({"hashes": sha1s[i:i + HASHLOOKUP_BATCH]}).encode()
+        body = json.dumps({"hashes": sha1s[i : i + HASHLOOKUP_BATCH]}).encode()
         req = urllib.request.Request(HASHLOOKUP_URL, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310 - fixed https:// URL
                 records = json.load(r)
         except (OSError, ValueError):
             return None
@@ -1894,13 +2580,14 @@ def hashlookup(sha1s: list[str]) -> dict[str, dict] | None:
     return known
 
 
-def hashlookup_vouch(d: Path, findings: list[dict], cfg: dict) -> list[dict]:
+def hashlookup_vouch(d: Path, findings: list[dict[str, Any]], cfg: Config) -> list[dict[str, Any]]:
     """For programs nothing vouched for: a file NSRL records as part of published software
-    is vouched for; one hashlookup lists as known malware is flagged. Returns new findings."""
+    is vouched for; one hashlookup lists as known malware is flagged. Returns new findings.
+    """
     if cfg.get("HASHLOOKUP", "yes").lower() not in ("yes", "true", "1"):
         return []
     waiting = [f for f in findings if f.get("unvouched") and f["level"] == WARN and f["path"]]
-    by_hash: dict[str, list[dict]] = {}
+    by_hash: dict[str, list[dict[str, Any]]] = {}
     for f in waiting:
         path = next((p for p in (d / "files" / f["path"], d / "extracted" / f["path"]) if p.is_file()), None)
         if path:
@@ -1910,15 +2597,23 @@ def hashlookup_vouch(d: Path, findings: list[dict], cfg: dict) -> list[dict]:
     known = hashlookup(sorted(by_hash))
     if known is None:
         return [finding(INFO, "", "CIRCL hashlookup couldn't be reached, so it couldn't vouch for any programs")]
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for sha, rec in known.items():
         for f in by_hash.get(sha, []):
             if rec.get("KnownMalicious"):
-                out.append(finding(DANGER, f["path"], f"listed as known malware ({rec['KnownMalicious']}) by CIRCL hashlookup"))
+                out.append(
+                    finding(DANGER, f["path"], f"listed as known malware ({rec['KnownMalicious']}) by CIRCL hashlookup")
+                )
             elif "RDS:package_id" in rec or "ProductCode" in rec:  # NSRL, not a user-uploaded package
-                product = rec.get("ProductCode", {}).get("ProductName", "") if isinstance(rec.get("ProductCode"), dict) else ""
-                f.update(level=INFO, msg=f["msg"] + "; but NSRL lists it as a published file"
-                         + (f" ({product})" if product else ""))
+                product = (
+                    rec.get("ProductCode", {}).get("ProductName", "")
+                    if isinstance(rec.get("ProductCode"), dict)
+                    else ""
+                )
+                f.update(
+                    level=INFO,
+                    msg=f["msg"] + "; but NSRL lists it as a published file" + (f" ({product})" if product else ""),
+                )
     return out
 
 
@@ -1986,7 +2681,7 @@ def codesign_roots() -> Path:
 def der_to_pem_crl(der: bytes) -> bytes:
     """No parsing, just the armour: osslsigncode (sandboxed) reads it."""
     b64 = base64.encodebytes(der).replace(b"\n", b"")
-    lines = b"\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    lines = b"\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
     return b"-----BEGIN X509 CRL-----\n" + lines + b"\n-----END X509 CRL-----\n"
 
 
@@ -1996,11 +2691,31 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
     osslsigncode parses the hostile file, so it runs as the torrent user, offline. A
     signature only counts when its certificates haven't been revoked (a stolen signing
     certificate gets revoked), so the revocation lists it names are fetched first, as
-    the torrent user, which can reach the internet but never the Mac or the LAN."""
-    def verify(*extra: str) -> subprocess.CompletedProcess:
-        return run_step(["osslsigncode", "verify", "-ignore-cdp", "-CAfile", str(roots), "-TSA-CAfile", str(roots),
-                         *extra, "-in", str(path)], step_unit("authenticode", d.name), "RuntimeMaxSec=300",
-                        *offline_sandbox("512M"), capture_output=True, text=True, errors="replace")
+    the torrent user, which can reach the internet but never the Mac or the LAN.
+    """
+
+    def verify(*extra: str) -> subprocess.CompletedProcess[Any]:
+        return run_step(
+            [
+                "osslsigncode",
+                "verify",
+                "-ignore-cdp",
+                "-CAfile",
+                str(roots),
+                "-TSA-CAfile",
+                str(roots),
+                *extra,
+                "-in",
+                str(path),
+            ],
+            step_unit("authenticode", d.name),
+            "RuntimeMaxSec=300",
+            *offline_sandbox("512M"),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+
     first = verify()
     text = first.stdout + first.stderr
     if "No signature found" in text:
@@ -2010,9 +2725,13 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
     crls = b""
     for n, url in enumerate(sorted(set(CDP_RE.findall(text)))[:MAX_CRLS]):
         dest = work / f"crl-{n}.der"
-        got = run_step(["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30",
-                        "-o", str(dest), url], step_unit("crl", d.name), "RuntimeMaxSec=60", *aria2_sandbox(work),
-                       capture_output=True)
+        got = run_step(
+            ["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30", "-o", str(dest), url],
+            step_unit("crl", d.name),
+            "RuntimeMaxSec=60",
+            *aria2_sandbox(work),
+            capture_output=True,
+        )
         if got.returncode == 0:
             try:
                 with open_nofollow(dest) as fh:
@@ -2033,10 +2752,11 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
     return "invalid", why
 
 
-def authenticode_vouch(d: Path, findings: list[dict]) -> list[dict]:
+def authenticode_vouch(d: Path, findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """For Windows programs nothing else vouched for: a valid, unrevoked signature from a
     CA Windows trusts vouches for one; a signature that no longer matches the file (the
-    file was changed after signing, as cracks do) is called out."""
+    file was changed after signing, as cracks do) is called out.
+    """
     waiting = []
     for f in findings:
         if f.get("unvouched") and f["level"] == WARN and f["path"]:
@@ -2047,7 +2767,7 @@ def authenticode_vouch(d: Path, findings: list[dict]) -> list[dict]:
         return []
     roots = codesign_roots()
     work = d / "authenticode"
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for f, path in waiting[:MAX_SIGNATURE_CHECKS]:
         shutil.rmtree(work, ignore_errors=True)
         # Safe as root: d is root-owned and authenticode/ was just removed.
@@ -2063,8 +2783,14 @@ def authenticode_vouch(d: Path, findings: list[dict]) -> list[dict]:
         elif state == "invalid":
             f["msg"] += f"; it's signed, but the signature doesn't hold up ({detail})"
     if len(waiting) > MAX_SIGNATURE_CHECKS:
-        out.append(finding(INFO, "", f"only the first {MAX_SIGNATURE_CHECKS} of {len(waiting)} Windows programs had "
-                                     "their signatures checked"))
+        out.append(
+            finding(
+                INFO,
+                "",
+                f"only the first {MAX_SIGNATURE_CHECKS} of {len(waiting)} Windows programs had "
+                "their signatures checked",
+            )
+        )
     return out
 
 
@@ -2119,13 +2845,14 @@ before opening it. Don't repeat a finding the scan already reported unless you h
 add. If nothing stands out, return no concerns."""
 
 
-def ai_enabled(cfg: dict) -> bool:
+def ai_enabled(cfg: Config) -> bool:
+    """Return True if the config switches the AI review on."""
     return cfg.get("AI_REVIEW", "no").lower() in ("yes", "true", "1")
 
 
-def program_facts(d: Path) -> list[dict]:
+def program_facts(d: Path) -> list[dict[str, Any]]:
     """Size, kind and readable strings of the programs worth a closer look."""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for _rank, rel, path, kind in vt_candidates(d):
         if kind != "exec" or len(out) >= AI_MAX_PROGRAMS:
             continue
@@ -2136,22 +2863,34 @@ def program_facts(d: Path) -> list[dict]:
             continue
         program = next((desc for magic, desc in EXEC_MAGIC if head.startswith(magic)), "script or other")
         strings = [s.decode()[:120] for s in STRINGS_RE.findall(head)]
-        out.append({"path": rel, "size": path.stat().st_size, "type": program,
-                    "strings_sample": sorted(set(strings), key=strings.index)[:60]})
+        out.append(
+            {
+                "path": rel,
+                "size": path.stat().st_size,
+                "type": program,
+                "strings_sample": sorted(set(strings), key=strings.index)[:60],
+            }
+        )
     return out
 
 
-def ai_request(meta: dict, findings: list[dict], programs: list[dict]) -> dict:
+def ai_request(meta: dict[str, Any], findings: list[dict[str, Any]], programs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the AI review request the Mac sends to the Anthropic API."""
     data = {
-        "torrent_name": meta.get("name", ""), "category": meta.get("category", ""),
-        "total_size": meta.get("total", 0), "file_count": meta.get("file_count", 0),
+        "torrent_name": meta.get("name", ""),
+        "category": meta.get("category", ""),
+        "total_size": meta.get("total", 0),
+        "file_count": meta.get("file_count", 0),
         "files": meta.get("files", [])[:AI_MAX_FILES],
-        "findings": [{"level": ["info", "warning", "danger", "infected"][f["level"]], "path": f["path"],
-                      "message": f["msg"]} for f in findings[:AI_MAX_FINDINGS]],
+        "findings": [
+            {"level": ["info", "warning", "danger", "infected"][f["level"]], "path": f["path"], "message": f["msg"]}
+            for f in findings[:AI_MAX_FINDINGS]
+        ],
         "programs": programs,
     }
     return {
-        "model": AI_MODEL, "max_tokens": 16000,
+        "model": AI_MODEL,
+        "max_tokens": 16000,
         "output_config": {"effort": "high", "format": {"type": "json_schema", "schema": AI_SCHEMA}},
         # Scans of malware can trip a safety classifier; the API then retries on another model.
         "fallbacks": "default",
@@ -2160,22 +2899,28 @@ def ai_request(meta: dict, findings: list[dict], programs: list[dict]) -> dict:
     }
 
 
-def ai_review(meta: dict, findings: list[dict], d: Path, reply) -> list[dict]:
+def ai_review(meta: dict[str, Any], findings: list[dict[str, Any]], d: Path, reply: object) -> list[dict[str, Any]]:
     """Findings from Claude's review (sent by the Mac, which holds the key): warnings and
-    dangers only, never anything that clears a file."""
+    dangers only, never anything that clears a file.
+    """
     if isinstance(reply, dict) and "st_error" in reply:
         return [finding(INFO, "", f"AI review didn't run ({str(reply['st_error'])[:200]})")]
     if not isinstance(reply, dict) or reply.get("stop_reason") != "end_turn":
         why = reply.get("stop_reason") if isinstance(reply, dict) else "no answer"
         return [finding(INFO, "", f"AI review didn't finish ({why})")]
-    text = "".join(b.get("text", "") for b in reply.get("content", []) if isinstance(b, dict) and b.get("type") == "text")
+    text = "".join(
+        b.get("text", "") for b in reply.get("content", []) if isinstance(b, dict) and b.get("type") == "text"
+    )
     try:
         concerns = json.loads(text)["concerns"]
     except (ValueError, KeyError, TypeError):
         return [finding(INFO, "", "AI review's answer couldn't be read")]
     # Only paths that exist in this download: a made-up one shows as about the whole torrent.
-    known = ({f["path"] for f in meta.get("files", [])} | {f["path"] for f in findings}
-             | {rel for _r, rel, _p, _k in vt_candidates(d)})
+    known = (
+        {f["path"] for f in meta.get("files", [])}
+        | {f["path"] for f in findings}
+        | {rel for _r, rel, _p, _k in vt_candidates(d)}
+    )
     out = []
     for c in concerns[:AI_MAX_CONCERNS] if isinstance(concerns, list) else []:
         if not isinstance(c, dict) or not isinstance(c.get("reason"), str):
@@ -2186,8 +2931,8 @@ def ai_review(meta: dict, findings: list[dict], d: Path, reply) -> list[dict]:
     return out or [finding(INFO, "", "AI review found nothing further to flag")]
 
 
-
-def verify_checksum(d: Path, expected: str) -> list[dict]:
+def verify_checksum(d: Path, expected: str) -> list[dict[str, Any]]:
+    """Check the publisher's checksum against the download's files."""
     expected = expected.lower().strip()
     files = sorted(walk_files(d / "files"), key=lambda f: -f[1])
     for rel, _ in files:
@@ -2196,16 +2941,15 @@ def verify_checksum(d: Path, expected: str) -> list[dict]:
     return [finding(DANGER, "", "no file matches the SHA-256 checksum you provided; the download may be tampered with")]
 
 
-def trust_checksum(findings: list[dict]) -> None:
+def trust_checksum(findings: list[dict[str, Any]]) -> None:
     """A file that matches the publisher's checksum is the publisher's file, so ClamAV
     skipping it (or files inside it) for size, or VirusTotal never having seen a program
-    inside it, isn't a reason to hold it back. Detections and other warnings still count."""
+    inside it, isn't a reason to hold it back. Detections and other warnings still count.
+    """
     for v in [f["path"] for f in findings if f.get("verified")]:
         for f in findings:
             if (f.get("unscanned") or f.get("unvouched")) and (f["path"] == v or f["path"].startswith(v + ".d/")):
                 f.update(level=INFO, msg=f["msg"] + "; matches the publisher's checksum")
-
-
 
 
 # ---------------------------------------------------------------- disarming
@@ -2223,26 +2967,40 @@ DISARM_CATEGORIES = ("media", "docs")
 SUB_MAX_LINE = 64 * 1024
 ASS_SECTIONS = {b"[script info]", b"[v4+ styles]", b"[v4 styles]", b"[events]"}  # no [fonts] or [graphics]
 SUB_CONTROL = bytes(c for c in range(32) if c not in (9, 10, 13)) + b"\x7f"
-PDF_BAD_ACTIONS = {"/JavaScript", "/Launch", "/SubmitForm", "/ImportData", "/GoToE", "/RichMediaExecute",
-                   "/Rendition", "/Sound", "/Movie"}
+PDF_BAD_ACTIONS = {
+    "/JavaScript",
+    "/Launch",
+    "/SubmitForm",
+    "/ImportData",
+    "/GoToE",
+    "/RichMediaExecute",
+    "/Rendition",
+    "/Sound",
+    "/Movie",
+}
 
 
-def disarm_enabled(cfg: dict, meta: dict) -> bool:
+def disarm_enabled(cfg: Config, meta: dict[str, Any]) -> bool:
+    """Return True if media and PDFs should be rebuilt; never for a checksum-verified download."""
     # A file the publisher's checksum vouches for must stay byte-for-byte what they published.
-    return (cfg.get("DISARM_MEDIA", "yes").lower() in ("yes", "true", "1")
-            and meta.get("category") in DISARM_CATEGORIES and not meta.get("sha256"))
+    return (
+        cfg.get("DISARM_MEDIA", "yes").lower() in ("yes", "true", "1")
+        and meta.get("category") in DISARM_CATEGORIES
+        and not meta.get("sha256")
+    )
 
 
 def sanitize_subtitle(data: bytes, ext: str) -> bytes:
     """Subtitles rebuilt line by line: no control characters, no absurdly long lines, and
     for ASS/SSA only the script info, styles and events (embedded fonts and pictures go).
-    Works on bytes so any 8-bit or UTF-8 text keeps its encoding; UTF-16 is converted and back."""
+    Works on bytes so any 8-bit or UTF-8 text keeps its encoding; UTF-16 is converted and back.
+    """
     utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
     if utf16:
         data = data.decode("utf-16", "replace").encode("utf-8")
     out, section = [], None
-    for line in data.split(b"\n"):
-        line = line.rstrip(b"\r").translate(None, SUB_CONTROL)[:SUB_MAX_LINE]
+    for raw in data.split(b"\n"):
+        line = raw.rstrip(b"\r").translate(None, SUB_CONTROL)[:SUB_MAX_LINE]
         if ext in ("ass", "ssa"):
             head = line.strip().lower()
             if head.startswith(b"[") and head.endswith(b"]"):
@@ -2255,66 +3013,100 @@ def sanitize_subtitle(data: bytes, ext: str) -> bytes:
 
 
 def ffmpeg_cmd(ext: str, src: Path, dest: Path) -> list[str]:
+    """Return the ffmpeg command that rebuilds one media file without its attachments or metadata."""
     base = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(src)]
     if ext in DISARM_VIDEO:
         # Copy the picture, sound and subtitle streams as they are; leave out attachments
         # (fonts, which a player's font engine would parse) and data streams.
-        return base + ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-map_metadata", "0",
-                       "-max_muxing_queue_size", "9999", "-y", str(dest)]
+        return [
+            *base,
+            "-map",
+            "0:v?",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
+            "-c",
+            "copy",
+            "-map_metadata",
+            "0",
+            "-max_muxing_queue_size",
+            "9999",
+            "-y",
+            str(dest),
+        ]
     quality = ["-q:v", "2"] if ext in ("jpg", "jpeg") else []
-    return base + ["-map_metadata", "-1", "-frames:v", "1", "-update", "1", *quality, "-y", str(dest)]
+    return [*base, "-map_metadata", "-1", "-frames:v", "1", "-update", "1", *quality, "-y", str(dest)]
 
 
-def cmd_disarm_pdf(args, _cfg) -> int:
-    """Runs as the torrent user, offline (see disarm): the PDF without scripts, automatic
-    actions, launch/submit actions, embedded files or XFA forms."""
-    import pikepdf  # only installed in the VM
-    removed = 0
-    containers = (pikepdf.Array, pikepdf.Dictionary, pikepdf.Stream)
+class PdfScrubber:
+    """Removes active content from a PDF's objects, counting what it took out."""
 
-    def direct_container(v) -> bool:  # numbers come back as Python ints; shared objects get their own pass
-        return isinstance(v, containers) and not v.is_indirect
+    def __init__(self, pikepdf: Any) -> None:
+        """Use the given pikepdf module (imported lazily: it is only installed in the VM)."""
+        self.pikepdf = pikepdf
+        self.removed = 0
+        self.containers = (pikepdf.Array, pikepdf.Dictionary, pikepdf.Stream)
 
-    def scrub(o, depth: int = 0) -> None:
-        nonlocal removed
+    def direct_container(self, v: Any) -> bool:  # numbers come back as Python ints; shared objects get their own pass
+        """Return True for a PDF dictionary or array stored inline (not a shared object)."""
+        return isinstance(v, self.containers) and not v.is_indirect
+
+    def scrub(self, o: Any, depth: int = 0) -> None:
+        """Remove active content (JavaScript, actions, embedded files) from a PDF object, recursively."""
         if depth > 64:
             return
-        if isinstance(o, pikepdf.Array):
+        if isinstance(o, self.pikepdf.Array):
             for item in o:
-                if direct_container(item):
-                    scrub(item, depth + 1)
+                if self.direct_container(item):
+                    self.scrub(item, depth + 1)
             return
-        if not isinstance(o, (pikepdf.Dictionary, pikepdf.Stream)):
+        if not isinstance(o, (self.pikepdf.Dictionary, self.pikepdf.Stream)):
             return
+        if self.strip(o):
+            return
+        for k in list(o.keys()):
+            v = o[k]
+            if self.direct_container(v):
+                self.scrub(v, depth + 1)
+
+    def strip(self, o: Any) -> bool:
+        """Remove a dictionary's active entries; True if it was a bad action, now emptied."""
         if str(o.get("/S", "")) in PDF_BAD_ACTIONS:
             for k in list(o.keys()):
                 del o[k]
-            removed += 1
-            return
+            self.removed += 1
+            return True
         for k in ("/AA", "/JS", "/OpenAction", "/XFA", "/EmbeddedFiles", "/JavaScript", "/RichMediaContent"):
             if k in o:
                 del o[k]
-                removed += 1
-        if isinstance(o, pikepdf.Stream) and str(o.get("/Type", "")) == "/EmbeddedFile":
+                self.removed += 1
+        if isinstance(o, self.pikepdf.Stream) and str(o.get("/Type", "")) == "/EmbeddedFile":
             o.write(b"")
-            removed += 1
-        for k in list(o.keys()):
-            v = o[k]
-            if direct_container(v):
-                scrub(v, depth + 1)
+            self.removed += 1
+        return False
 
+
+def cmd_disarm_pdf(args: argparse.Namespace, _cfg: Config) -> int:
+    """Runs as the torrent user, offline (see disarm): the PDF without scripts, automatic
+    actions, launch/submit actions, embedded files or XFA forms.
+    """
+    import pikepdf  # only installed in the VM
+
+    scrubber = PdfScrubber(pikepdf)
     with pikepdf.open(args.src) as pdf:
         for obj in pdf.objects:
-            scrub(obj)
-        scrub(pdf.trailer)
+            scrubber.scrub(obj)
+        scrubber.scrub(pdf.trailer)
         pdf.save(args.dest)
-    print(json.dumps({"removed": removed}))
+    print(json.dumps({"removed": scrubber.removed}))
     return 0
 
 
 def take_output(work_file: Path, target: Path) -> bool:
     """Put what an unprivileged step wrote in place of `target`. Copied through one checked
-    descriptor into a file root creates, so nothing can be swapped in along the way."""
+    descriptor into a file root creates, so nothing can be swapped in along the way.
+    """
     tmp = None
     try:
         with open_nofollow(work_file) as src:
@@ -2335,6 +3127,7 @@ def take_output(work_file: Path, target: Path) -> bool:
 
 
 def replace_bytes(target: Path, data: bytes) -> None:
+    """Replace a file's contents atomically."""
     fd, tmp = tempfile.mkstemp(prefix=".disarm-", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -2346,14 +3139,15 @@ def replace_bytes(target: Path, data: bytes) -> None:
             os.unlink(tmp)
 
 
-def disarm(d: Path, on_progress=lambda _msg: None) -> list[dict]:
+def disarm(d: Path, on_progress: Callable[[str], object] = lambda _msg: None) -> list[dict[str, Any]]:
     """Rebuild the download's videos, pictures, subtitles and PDFs in place (files/ is
     root's by now). ffmpeg and pikepdf parse hostile files, so they run as the torrent
-    user with no network, writing only to a scratch folder."""
+    user with no network, writing only to a scratch folder.
+    """
     targets = [(rel, size) for rel, size in walk_files(d / "files") if ext_of(rel) in DISARM_ALL and size > 0]
     if not targets:
         return []
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     rebuilt = 0
     work = d / "disarm"
     shutil.rmtree(work, ignore_errors=True)
@@ -2379,23 +3173,42 @@ def disarm(d: Path, on_progress=lambda _msg: None) -> list[dict]:
                 out.append(finding(WARN, rel, "not enough space in the VM to rebuild it; this is the original"))
                 continue
             dest = work / f"{n}.{ext}"
-            cmd = (["/usr/bin/python3", "-I", str(AGENT), "disarm-pdf", str(src), str(dest)] if ext in DISARM_PDF
-                   else ffmpeg_cmd(ext, src, dest))
-            res = run_step(cmd, step_unit("disarm", d.name), "RuntimeMaxSec=10800", *offline_sandbox("1G", work),
-                           capture_output=True, text=True, errors="replace")
+            cmd = (
+                ["/usr/bin/python3", "-I", str(AGENT), "disarm-pdf", str(src), str(dest)]
+                if ext in DISARM_PDF
+                else ffmpeg_cmd(ext, src, dest)
+            )
+            res = run_step(
+                cmd,
+                step_unit("disarm", d.name),
+                "RuntimeMaxSec=10800",
+                *offline_sandbox("1G", work),
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
             if res.returncode == 0 and take_output(dest, src):
                 rebuilt += 1
             else:
                 why = (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1][:200]
-                out.append(finding(WARN, rel, f"couldn't be rebuilt to strip anything hidden in it ({why}); "
-                                              "this is the original"))
+                out.append(
+                    finding(
+                        WARN, rel, f"couldn't be rebuilt to strip anything hidden in it ({why}); this is the original"
+                    )
+                )
             dest.unlink(missing_ok=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if rebuilt:
-        out.append(finding(INFO, "", f"rebuilt {rebuilt} video/picture/subtitle/PDF file(s) to strip anything hidden "
-                                     "in them, so they're no longer byte-identical to the torrent's (DISARM_MEDIA=no "
-                                     "keeps the originals)"))
+        out.append(
+            finding(
+                INFO,
+                "",
+                f"rebuilt {rebuilt} video/picture/subtitle/PDF file(s) to strip anything hidden "
+                "in them, so they're no longer byte-identical to the torrent's (DISARM_MEDIA=no "
+                "keeps the originals)",
+            )
+        )
     return out
 
 
@@ -2404,10 +3217,10 @@ HOLD_SECONDS = 24 * 3600
 
 def write_manifest(d: Path) -> str:
     """Size and SHA-256 of every file that was scanned, so the Mac can check that what
-    it received is exactly that. Root's, in root's folder. Returns its own SHA-256."""
+    it received is exactly that. Root's, in root's folder. Returns its own SHA-256.
+    """
     files = walk_files(d / "files")
-    data = json.dumps({rel: [size, sha256_file(d / "files" / rel)] for rel, size in files},
-                      sort_keys=True).encode()
+    data = json.dumps({rel: [size, sha256_file(d / "files" / rel)] for rel, size in files}, sort_keys=True).encode()
     fd, tmp = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=d)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
@@ -2416,7 +3229,8 @@ def write_manifest(d: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
+def scan(d: Path, meta: dict[str, Any], cfg: Config, quiet: bool = False) -> int:
+    """Run every scan on a download and record the verdict; returns the exit status."""
     # 7z and ClamAV run as the torrent user on hostile files, so the torrent user's
     # network limits must be up first. Rules don't survive a VM reboot, and rescan
     # and --scan-only don't go through prepare().
@@ -2437,8 +3251,10 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     category = meta["category"]
     set_phase(d, meta, "Checking what each file really is")
     findings = inspect_unprivileged(d / "files", category, meta["name"], d.name) + list(meta.get("disarm_findings", []))
-    findings += [finding(DANGER, rel, "symlink or special file: not scanned, and won't be copied to your Mac")
-                 for rel in special_entries(d / "files")]
+    findings += [
+        finding(DANGER, rel, "symlink or special file: not scanned, and won't be copied to your Mac")
+        for rel in special_entries(d / "files")
+    ]
     set_phase(d, meta, "Unpacking archives")
     findings += extract_archives(d, files, d / "files", cfg, category)
     findings += packed_programs(d)
@@ -2450,10 +3266,11 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     run(["chmod", "-R", "a+rX,go-w", str(d / "extracted")])  # -R doesn't follow symlinks
     set_phase(d, meta, "Virus scan (ClamAV)")
 
-    def wait_for_other_scan():
+    def wait_for_other_scan() -> None:
         set_phase(d, meta, "Waiting for another virus scan to finish")
         if not quiet:
             print("Waiting for another virus scan to finish…", flush=True)
+
     locked = frozenset(f["path"] for f in findings if f.get("encrypted"))
     findings += clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked)
     set_phase(d, meta, "YARA rules")
@@ -2470,16 +3287,25 @@ def scan(d: Path, meta: dict, cfg: dict, quiet: bool = False) -> int:
     # S-3: nothing CLEAN is copied until a day after the first scan, and then only after
     # fresh definitions and a rescan (the Mac keeps its own record and enforces it too).
     meta.setdefault("hold_until", int(time.time()) + HOLD_SECONDS)
-    meta.update(status="released" if meta.get("released_to") else "scanned", phase="",
-                scan={"verdict": SCAN_VERDICT[level], "findings": findings, "at": now(), "manifest": manifest,
-                      "base": base, "lookups": "pending"})
+    meta.update(
+        status="released" if meta.get("released_to") else "scanned",
+        phase="",
+        scan={
+            "verdict": SCAN_VERDICT[level],
+            "findings": findings,
+            "at": now(),
+            "manifest": manifest,
+            "base": base,
+            "lookups": "pending",
+        },
+    )
     save_meta(d, meta)
     if not quiet:
         print_report(meta)
     return level
 
 
-def after_lookups(d: Path, meta: dict, findings: list[dict], cfg: dict) -> list[dict]:
+def after_lookups(d: Path, meta: dict[str, Any], findings: list[dict[str, Any]], cfg: Config) -> list[dict[str, Any]]:
     """The checks that vouch for programs, run on everything found so far."""
     if meta.get("sha256"):
         set_phase(d, meta, "Checking the publisher's checksum")
@@ -2493,16 +3319,21 @@ def after_lookups(d: Path, meta: dict, findings: list[dict], cfg: dict) -> list[
     return findings
 
 
-def set_findings(d: Path, meta: dict, findings: list[dict], lookups: str) -> None:
+def set_findings(d: Path, meta: dict[str, Any], findings: list[dict[str, Any]], lookups: str) -> None:
+    """Record the scan's findings, verdict and lookup state."""
     level = max_level(findings)
     # "at" stays the scan's time: the files haven't changed, and the app tells scans apart by it.
     meta["scan"].update(verdict=SCAN_VERDICT[level], findings=findings, lookups=lookups)
     save_meta(d, meta)
 
 
-def print_report(meta: dict) -> None:
+def print_report(meta: dict[str, Any]) -> None:
+    """Print a download's scan report."""
     print(f"\n{paint(shown(meta['name']), '1')}  [{meta['id']}]")
-    print(f"  {human(meta['total'])}, {meta['file_count']} file(s), category: {meta['category']}, status: {meta['status']}")
+    print(
+        f"  {human(meta['total'])}, {meta['file_count']} file(s), "
+        f"category: {meta['category']}, status: {meta['status']}"
+    )
     if meta.get("released_to"):
         print(f"  released to: {shown(meta['released_to'])}")
     if meta.get("error"):
@@ -2518,8 +3349,9 @@ def print_report(meta: dict) -> None:
         print_findings(meta["precheck"]["findings"])
 
 
-def precheck(src: Path, cfg: dict, category: str | None, sha256: str | None,
-             auto_release: bool) -> tuple[dict, dict, bool]:
+def precheck(
+    src: Path, cfg: Config, category: str | None, sha256: str | None, auto_release: bool
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Fetch the file list and apply name rules. Returns (meta, torrent info, already existed)."""
     if not src.exists():
         die(f"missing {src}")
@@ -2551,27 +3383,39 @@ def precheck(src: Path, cfg: dict, category: str | None, sha256: str | None,
     run(["install", "-d", "-o", TORRENT_USER, "-g", TORRENT_USER, str(d / "files")])
     biggest = sorted(info["files"], key=lambda f: -f[1])
     meta = {
-        "id": item_id, "name": info["name"], "infohash": info["infohash"], "total": info["total"],
-        "file_count": len(info["files"]), "files": [{"path": p, "size": sz} for p, sz in biggest[:200]],
-        "category": category, "category_auto": auto_category,
-        "added": now(), "sha256": sha256.strip().lower() if sha256 else None, "auto_release": auto_release,
-        "status": "rejected" if level >= DANGER else "prechecked", "phase": "",
+        "id": item_id,
+        "name": info["name"],
+        "infohash": info["infohash"],
+        "total": info["total"],
+        "file_count": len(info["files"]),
+        "files": [{"path": p, "size": sz} for p, sz in biggest[:200]],
+        "category": category,
+        "category_auto": auto_category,
+        "added": now(),
+        "sha256": sha256.strip().lower() if sha256 else None,
+        "auto_release": auto_release,
+        "status": "rejected" if level >= DANGER else "prechecked",
+        "phase": "",
         "precheck": {"verdict": PRE_VERDICT[level], "findings": findings},
     }
     save_meta(d, meta)
     return meta, info, False
 
 
-def check_space(meta: dict) -> None:
+def check_space(meta: dict[str, Any]) -> None:
+    """Stop with an error if the quarantine can't hold the rest of the download."""
     have = sum(sz for _, sz in walk_files(QUARANTINE / meta["id"] / "files"))
     need = (meta["total"] - have) * 1.05 + 1024**3
     free = shutil.disk_usage(QUARANTINE).free
     if need > free:
-        die(f"Not enough space in the VM ({human(free)} free, need {human(need)}). "
-            "Delete old downloads, or grow the disk (see README).")
+        die(
+            f"Not enough space in the VM ({human(free)} free, need {human(need)}). "
+            "Delete old downloads, or grow the disk (see README)."
+        )
 
 
 def unit_name(item_id: str) -> str:
+    """Return the systemd unit name for a download's job."""
     return f"st-{item_id}"
 
 
@@ -2586,36 +3430,47 @@ def proc_start_time(pid: int) -> str | None:
         return None
 
 
-def claim(meta: dict) -> None:
+def claim(meta: dict[str, Any]) -> None:
     """Record this process as the one working on the item. Downloads run from the
-    terminal aren't systemd units, so this is how other commands know they're alive."""
+    terminal aren't systemd units, so this is how other commands know they're alive.
+    """
     meta["worker"] = {"pid": os.getpid(), "start": proc_start_time(os.getpid())}
 
 
-def worker_alive(meta: dict) -> bool:
+def worker_alive(meta: dict[str, Any]) -> bool:
+    """Return True if the job's worker process is still the one recorded."""
     w = meta.get("worker") or {}
     return w.get("start") is not None and proc_start_time(w.get("pid", 0)) == w["start"]
 
 
-def is_running(meta: dict, units: set[str]) -> bool:
+def is_running(meta: dict[str, Any], units: set[str]) -> bool:
+    """Return True if a download's job is running."""
     return meta["id"] in units or (meta["status"] in BUSY and worker_alive(meta))
 
 
 def active_units() -> set[str]:
-    res = run(["systemctl", "list-units", "--type=service", "--state=active,activating", "--plain",
-               "--no-legend", "st-*"], capture_output=True, text=True)
+    """Return the names of the active st-* units."""
+    res = run(
+        ["systemctl", "list-units", "--type=service", "--state=active,activating", "--plain", "--no-legend", "st-*"],
+        capture_output=True,
+        text=True,
+    )
     names = [line.split()[0] for line in res.stdout.splitlines() if line.strip()]
     return {n[3:].removesuffix(".service") for n in names if not n.startswith(STEP_PREFIX)}
 
 
-def item_view(d: Path, running: set[str]) -> dict:
+def item_view(d: Path, running: set[str]) -> dict[str, Any]:
+    """Return a download's meta.json for the app, with its live state filled in."""
     meta = load_meta(d)
     alive = is_running(meta, running)
     just_queued = meta["status"] == "queued" and time.time() - meta.get("queued_at", 0) < 15
     if meta["status"] in BUSY and not alive and not just_queued:
         # The background job died (e.g. the VM restarted): make the state honest.
-        meta.update(status="downloaded" if meta["status"] == "scanning" else "incomplete", phase="",
-                    error=meta.get("error") or "Interrupted (the VM may have restarted). Resume it to continue.")
+        meta.update(
+            status="downloaded" if meta["status"] == "scanning" else "incomplete",
+            phase="",
+            error=meta.get("error") or "Interrupted (the VM may have restarted). Resume it to continue.",
+        )
         save_meta(d, meta)
     meta["running"] = alive
     meta["release_verdict"] = release_verdict(meta)
@@ -2627,7 +3482,8 @@ def item_view(d: Path, running: set[str]) -> dict:
 # ---------------------------------------------------------------- commands
 
 
-def cmd_get(args, cfg) -> int:
+def cmd_get(args: argparse.Namespace, cfg: Config) -> int:
+    """Precheck, download and scan a torrent from the inbox (the CLI's get command)."""
     health = enforce(cfg)
     vpn = next(c for c in health["checks"] if c["id"] == "vpn")
     print(("✓ " if vpn["state"] == "ok" else "⚠ ") + vpn["title"] + ": " + vpn["detail"])
@@ -2653,10 +3509,12 @@ def cmd_get(args, cfg) -> int:
     print_findings(meta["precheck"]["findings"])
 
     if level >= DANGER and not args.force:
-        print("\nNothing was downloaded. If you're sure, re-run with --force "
-              "(it will still be scanned and won't be released unless you force that too).")
+        print(
+            "\nNothing was downloaded. If you're sure, re-run with --force "
+            "(it will still be scanned and won't be released unless you force that too)."
+        )
         return 0
-    if level == WARN and not args.yes:
+    if level == WARN and not args.yes:  # noqa: SIM102 - reads better as a gate then a prompt
         if not sys.stdin.isatty() or input("\nDownload it into quarantine anyway? [y/N] ").strip().lower() != "y":
             meta["status"] = "skipped"
             save_meta(d, meta)
@@ -2669,7 +3527,8 @@ def cmd_get(args, cfg) -> int:
     return 0
 
 
-def cmd_add(args, cfg) -> int:
+def cmd_add(args: argparse.Namespace, cfg: Config) -> int:
+    """Precheck a torrent from the inbox and add it, without starting it."""
     enforce(cfg)
     meta, _info, existed = precheck(inbox() / args.source, cfg, args.category, args.sha256, not args.no_auto_release)
     meta["existed"] = existed
@@ -2677,7 +3536,8 @@ def cmd_add(args, cfg) -> int:
     return 0
 
 
-def cmd_start(args, cfg) -> int:
+def cmd_start(args: argparse.Namespace, cfg: Config) -> int:
+    """Start (or with --scan-only, rescan) a download as a background job."""
     d = item_dir(args.id)
     meta = load_meta(d)
     if is_running(meta, active_units()):
@@ -2699,18 +3559,29 @@ def cmd_start(args, cfg) -> int:
     meta.update(status="queued", phase="Starting", queued_at=time.time())
     meta.pop("error", None)
     save_meta(d, meta)
-    cmd = ["systemd-run", f"--unit={unit_name(meta['id'])}", "--collect", "--quiet",
-           "/usr/bin/python3", "/opt/safetorrent/st-guest.py", "run", meta["id"]]
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_name(meta['id'])}",
+        "--collect",
+        "--quiet",
+        "/usr/bin/python3",
+        "/opt/safetorrent/st-guest.py",
+        "run",
+        meta["id"],
+    ]
     res = run(cmd + (["--scan-only"] if args.scan_only else []), capture_output=True, text=True)
     if res.returncode != 0:
         meta.update(status="incomplete", phase="", error="Couldn't start: " + res.stderr.strip())
         save_meta(d, meta)
         die(meta["error"])
-    emit({"ok": True}) if args.json else print("Started in the background.")
+    if args.json:
+        emit({"ok": True})
+    else:
+        print("Started in the background.")
     return 0
 
 
-def cmd_run(args, cfg) -> int:
+def cmd_run(args: argparse.Namespace, cfg: Config) -> int:
     """Background job (systemd): download with watchdog, then scan."""
     d = item_dir(args.id)
     meta = load_meta(d)
@@ -2724,14 +3595,18 @@ def cmd_run(args, cfg) -> int:
         meta.update(status="blocked" if not args.scan_only else "downloaded", phase="", error=str(e))
         save_meta(d, meta)
     except Exception as e:  # keep the item in an honest state for the GUI
-        meta.update(status="incomplete" if meta["status"] != "scanning" else "downloaded", phase="",
-                    error=f"Unexpected error: {e}")
+        meta.update(
+            status="incomplete" if meta["status"] != "scanning" else "downloaded",
+            phase="",
+            error=f"Unexpected error: {e}",
+        )
         save_meta(d, meta)
         raise
     return 0
 
 
-def cmd_stop(args, cfg) -> int:
+def cmd_stop(args: argparse.Namespace, cfg: Config) -> int:
+    """Stop a download's job."""
     d = item_dir(args.id)
     meta = load_meta(d)
     run(["systemctl", "stop", unit_name(meta["id"])], capture_output=True)
@@ -2749,23 +3624,38 @@ def cmd_stop(args, cfg) -> int:
     elif meta["status"] == "scanning" or (meta["status"] == "downloaded" and "Interrupted" in meta.get("error", "")):
         meta.update(status="downloaded", phase="", error="Scan was stopped before finishing.")
     save_meta(d, meta)
-    emit({"ok": True}) if args.json else print("Stopped.")
+    if args.json:
+        emit({"ok": True})
+    else:
+        print("Stopped.")
     return 0
 
 
-def safe_item_view(d: Path, running: set[str]) -> dict:
+def safe_item_view(d: Path, running: set[str]) -> dict[str, Any]:
     """item_view, but one unreadable record shows as a broken item you can delete
-    instead of failing the whole list."""
+    instead of failing the whole list.
+    """
     try:
         return item_view(d, running)
     except (OSError, ValueError, KeyError) as e:
-        return {"id": d.name, "name": d.name, "status": "broken", "phase": "", "total": 0, "file_count": 0,
-                "files": [], "category": "", "added": "", "running": False,
-                "error": f"Its record couldn't be read ({e}). Delete it and add the torrent again.",
-                "precheck": {"verdict": "WARNING", "findings": []}}
+        return {
+            "id": d.name,
+            "name": d.name,
+            "status": "broken",
+            "phase": "",
+            "total": 0,
+            "file_count": 0,
+            "files": [],
+            "category": "",
+            "added": "",
+            "running": False,
+            "error": f"Its record couldn't be read ({e}). Delete it and add the torrent again.",
+            "precheck": {"verdict": "WARNING", "findings": []},
+        }
 
 
-def cmd_items(args, cfg) -> int:
+def cmd_items(args: argparse.Namespace, cfg: Config) -> int:
+    """Print every download as JSON for the app."""
     running = active_units()
     items = [safe_item_view(m.parent, running) for m in QUARANTINE.glob("*/meta.json")]
     items.sort(key=lambda m: m["added"], reverse=True)
@@ -2773,12 +3663,14 @@ def cmd_items(args, cfg) -> int:
     return 0
 
 
-def cmd_item(args, cfg) -> int:
+def cmd_item(args: argparse.Namespace, cfg: Config) -> int:
+    """Print one download as JSON for the app."""
     emit(item_view(item_dir(args.id), active_units()))
     return 0
 
 
-def cmd_health(args, cfg) -> int:
+def cmd_health(args: argparse.Namespace, cfg: Config) -> int:
+    """Print the health checks (as JSON with --json)."""
     health = check_health(cfg)
     if args.json:
         emit(health)
@@ -2786,12 +3678,19 @@ def cmd_health(args, cfg) -> int:
     marks = {"ok": paint("✓", "32"), "warn": paint("⚠", "33"), "block": paint("✖", "31")}
     for c in health["checks"]:
         print(f"  {marks[c['state']]} {c['title']}: {c['detail']}")
-    print("\n" + (paint("Downloads are blocked until the ✖ items are fixed.", "31") if health["blocked"]
-                  else paint("Downloads allowed.", "32")))
+    print(
+        "\n"
+        + (
+            paint("Downloads are blocked until the ✖ items are fixed.", "31")
+            if health["blocked"]
+            else paint("Downloads allowed.", "32")
+        )
+    )
     return 1 if health["blocked"] else 0
 
 
-def cmd_resume(args, cfg) -> int:
+def cmd_resume(args: argparse.Namespace, cfg: Config) -> int:
+    """Resume an interrupted download in the foreground."""
     enforce(cfg)
     d = item_dir(args.id)
     meta = load_meta(d)
@@ -2810,7 +3709,8 @@ def cmd_resume(args, cfg) -> int:
     return 0
 
 
-def cmd_rescan(args, cfg) -> int:
+def cmd_rescan(args: argparse.Namespace, cfg: Config) -> int:
+    """Scan an already-downloaded item again."""
     sync_inbox()
     cfg.update(load_config())
     d = item_dir(args.id)
@@ -2824,7 +3724,8 @@ def cmd_rescan(args, cfg) -> int:
     return 0
 
 
-def cmd_list(args, cfg) -> int:
+def cmd_list(args: argparse.Namespace, cfg: Config) -> int:
+    """Print a table of the downloads."""
     running = active_units()
     items = [safe_item_view(m.parent, running) for m in QUARANTINE.glob("*/meta.json")]
     if not items:
@@ -2834,17 +3735,20 @@ def cmd_list(args, cfg) -> int:
     print(f"{'ID':<11} {'RESULT':<11} {'STATUS':<12} {'SIZE':>9}  NAME")
     for m in items:
         v = (m.get("scan") or {}).get("verdict") or m["precheck"]["verdict"]
-        print(f"{m['id']:<11} {paint(f'{v:<11}', VERDICT_COLOR[v])} {m['status']:<12} {human(m['total']):>9}  {shown(m['name'])}")
+        verdict = paint(f"{v:<11}", VERDICT_COLOR[v])
+        print(f"{m['id']:<11} {verdict} {m['status']:<12} {human(m['total']):>9}  {shown(m['name'])}")
     print(f"\nVM free space: {human(shutil.disk_usage(QUARANTINE).free)}")
     return 0
 
 
-def cmd_report(args, cfg) -> int:
+def cmd_report(args: argparse.Namespace, cfg: Config) -> int:
+    """Print a download's scan report."""
     print_report(load_meta(item_dir(args.id)))
     return 0
 
 
-def cmd_last(args, cfg) -> int:
+def cmd_last(args: argparse.Namespace, cfg: Config) -> int:
+    """Print the id of the last download added."""
     last = QUARANTINE / ".last"
     print(last.read_text().strip() if last.exists() else "")
     return 0
@@ -2856,14 +3760,15 @@ def safe_folder_name(name: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def release_verdict(meta: dict) -> str:
+def release_verdict(meta: dict[str, Any]) -> str:
     """The verdict the CLI and the app decide copying on. A WARNING where part of the
     download was never scanned (too big for ClamAV, or an archive that wouldn't unpack)
     is UNSCANNED; one with a program no antivirus has a verdict on (brand-new malware
     looks exactly like this) is UNVOUCHED. Both need --force like SUSPICIOUS.
-    trust_checksum() has already lowered anything the publisher's checksum vouches for to INFO."""
+    trust_checksum() has already lowered anything the publisher's checksum vouches for to INFO.
+    """
     scan_ = meta.get("scan") or {}
-    v = scan_.get("verdict", "-")
+    v: str = scan_.get("verdict", "-")
     held = [f for f in scan_.get("findings", []) if f["level"] >= WARN]
     if v == "WARNING" and any(f.get("unscanned") for f in held):
         return "UNSCANNED"
@@ -2872,7 +3777,8 @@ def release_verdict(meta: dict) -> str:
     return v
 
 
-def scanned_meta(item_id: str) -> tuple[Path, dict]:
+def scanned_meta(item_id: str) -> tuple[Path, dict[str, Any]]:
+    """Return a download's folder and meta.json; exits unless it has been scanned."""
     d = item_dir(item_id)
     meta = load_meta(d)
     if meta["status"] not in ("scanned", "released") or "base" not in (meta.get("scan") or {}):
@@ -2882,16 +3788,17 @@ def scanned_meta(item_id: str) -> tuple[Path, dict]:
     return d, meta
 
 
-def cmd_lookups(args, cfg) -> int:
+def cmd_lookups(args: argparse.Namespace, cfg: Config) -> int:
     """What the Mac should look up for this scan (K-1: the API keys never enter the VM)."""
     d, _meta = scanned_meta(args.id)
     emit({"vt": vt_wanted(d, cfg)})
     return 0
 
 
-def cmd_apply_lookups(args, cfg) -> int:
+def cmd_apply_lookups(args: argparse.Namespace, cfg: Config) -> int:
     """Fold in the Mac's answers. --stage=vt reads {"nokey", "results"} and prints the AI
-    review request (or {}); --stage=ai reads the API's reply."""
+    review request (or {}); --stage=ai reads the API's reply.
+    """
     d, meta = scanned_meta(args.id)
     try:
         answer = json.loads(sys.stdin.read(8 << 20))
@@ -2913,23 +3820,28 @@ def cmd_apply_lookups(args, cfg) -> int:
     return 0
 
 
-def cmd_release_info(args, cfg) -> int:
+def cmd_release_info(args: argparse.Namespace, cfg: Config) -> int:
+    """Print what a release of this download would copy, and its verdict, as JSON."""
     meta = load_meta(item_dir(args.id))
     verdict = release_verdict(meta)
     auto = "auto" if meta.get("auto_release", True) else "manual"
     # The scan time last: the Mac asks again after copying, and a rescan in between must abort the copy.
     scanned_at = re.sub(r"\s", "", str((meta.get("scan") or {}).get("at", "-")))
-    print("\t".join([meta["id"], meta["status"], verdict, auto, safe_folder_name(meta["name"], meta["id"]),
-                     scanned_at]))
+    print(
+        "\t".join([meta["id"], meta["status"], verdict, auto, safe_folder_name(meta["name"], meta["id"]), scanned_at])
+    )
     return 0
 
 
-def cmd_manifest(args, cfg) -> int:
+def cmd_manifest(args: argparse.Namespace, cfg: Config) -> int:
+    """Print the scanned files' sizes and hashes, after checking nothing changed since the scan."""
     d = item_dir(args.id)
     want = (load_meta(d).get("scan") or {}).get("manifest")
     if not want:
-        die("there's no record of what was scanned (it was scanned by an older version). "
-            f"Scan it again first: safetorrent rescan {args.id}")
+        die(
+            "there's no record of what was scanned (it was scanned by an older version). "
+            f"Scan it again first: safetorrent rescan {args.id}"
+        )
     try:
         with open_nofollow(d / "manifest.json") as fh:
             data = fh.read()
@@ -2941,9 +3853,10 @@ def cmd_manifest(args, cfg) -> int:
     return 0
 
 
-def cmd_send(args, cfg) -> int:
+def cmd_send(args: argparse.Namespace, cfg: Config) -> int:
     """The download's files as a tar stream on stdout, for the Mac's receiver. Only
-    regular files and folders: anything else was flagged in the scan and never leaves."""
+    regular files and folders: anything else was flagged in the scan and never leaves.
+    """
     d = item_dir(args.id)
     if load_meta(d)["status"] not in ("scanned", "released"):
         die("it hasn't finished downloading and scanning")
@@ -2975,7 +3888,8 @@ def cmd_send(args, cfg) -> int:
     return 0
 
 
-def cmd_mark_released(args, cfg) -> int:
+def cmd_mark_released(args: argparse.Namespace, cfg: Config) -> int:
+    """Record where a download was released to on the Mac."""
     d = item_dir(args.id)
     meta = load_meta(d)
     meta.update(status="released", released_to=args.dest, released_at=now())
@@ -2984,7 +3898,8 @@ def cmd_mark_released(args, cfg) -> int:
     return 0
 
 
-def cmd_purge(args, cfg) -> int:
+def cmd_purge(args: argparse.Namespace, cfg: Config) -> int:
+    """Delete a download (or all of them) from the quarantine."""
     targets = [p.parent for p in QUARANTINE.glob("*/meta.json")] if args.id == "all" else [item_dir(args.id)]
     for d in targets:
         run(["systemctl", "stop", unit_name(d.name)], capture_output=True)
@@ -2997,7 +3912,8 @@ def cmd_purge(args, cfg) -> int:
     return 0
 
 
-def cmd_vpn(args, cfg) -> int:
+def cmd_vpn(args: argparse.Namespace, cfg: Config) -> int:
+    """Bring the VPN up and print the exit IP and leak test result."""
     try:
         ip = prepare(cfg)
         error = None
@@ -3018,7 +3934,7 @@ def cmd_vpn(args, cfg) -> int:
     return 0
 
 
-def cmd_refresh_defs(args, cfg) -> int:
+def cmd_refresh_defs(args: argparse.Namespace, cfg: Config) -> int:
     """Fresh ClamAV definitions and rules just before a held download's final rescan."""
     run(["systemctl", "stop", "clamav-freshclam"])
     res = run(["freshclam", "--quiet"])
@@ -3034,7 +3950,8 @@ def cmd_refresh_defs(args, cfg) -> int:
     return 0
 
 
-def cmd_update(args, cfg) -> int:
+def cmd_update(args: argparse.Namespace, cfg: Config) -> int:
+    """Update the virus definitions, YARA rules and scanning packages."""
     # With the VPN on, DNS only works through the tunnel (ST_DNS), so bring it up first.
     try:
         prepare(cfg)
@@ -3049,10 +3966,23 @@ def cmd_update(args, cfg) -> int:
     print("Installing security updates for the VM's tools…", flush=True)
     # As its own systemd unit: if the Mac side times out or disconnects, apt keeps
     # going instead of being killed halfway through an upgrade.
-    res = run(["systemd-run", "--unit=safetorrent-apt", "--wait", "--collect", "--quiet",
-               "--setenv=DEBIAN_FRONTEND=noninteractive", "/bin/sh", "-c",
-               "apt-get update -qq && apt-get install -y -qq --no-install-recommends "
-               + " ".join(SCAN_PACKAGES) + " && apt-get upgrade -y -qq"], capture_output=True, text=True)
+    res = run(
+        [
+            "systemd-run",
+            "--unit=safetorrent-apt",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--setenv=DEBIAN_FRONTEND=noninteractive",
+            "/bin/sh",
+            "-c",
+            "apt-get update -qq && apt-get install -y -qq --no-install-recommends "
+            + " ".join(SCAN_PACKAGES)
+            + " && apt-get upgrade -y -qq",
+        ],
+        capture_output=True,
+        text=True,
+    )
     if res.returncode != 0:
         detail = (res.stderr.strip().splitlines() or ["see `journalctl -u safetorrent-apt`"])[-1]
         print(paint(f"Security updates didn't finish: {detail}", "33"))
@@ -3077,16 +4007,21 @@ def _remove(p: Path) -> None:
 def secure_layout() -> None:
     """VMs set up before this version gave the torrent user QUARANTINE, STATE_DIR and
     every download's folder. Take them back for root. Parents first, so the torrent
-    user can no longer swap entries while the rest is fixed."""
-    if (all(p.lstat().st_uid == 0 for p in (QUARANTINE, STATE_DIR))
-            and TORRENT_HOME.is_dir() and not TORRENT_HOME.is_symlink()):
+    user can no longer swap entries while the rest is fixed.
+    """
+    if (
+        all(p.lstat().st_uid == 0 for p in (QUARANTINE, STATE_DIR))
+        and TORRENT_HOME.is_dir()
+        and not TORRENT_HOME.is_symlink()
+    ):
         return
     for p in (QUARANTINE, STATE_DIR):
         os.lchown(p, 0, 0)
-        os.chmod(p, 0o755)
+        os.chmod(p, 0o755)  # noqa: S103 - root-owned, readable by the torrent user
     # Caches root trusted but the torrent user could have written: start them afresh.
     for p in [STATE_DIR / n for n in ("vpn-state.json", "vt-state.json", "dht.dat", "metadata")] + list(
-            STATE_DIR.glob("metadata-*")):
+        STATE_DIR.glob("metadata-*")
+    ):
         if p.is_symlink() or p.exists():
             _remove(p)
     if TORRENT_HOME.is_symlink() or (TORRENT_HOME.exists() and not TORRENT_HOME.is_dir()):
@@ -3095,44 +4030,55 @@ def secure_layout() -> None:
     os.lchown(TORRENT_HOME, pwd.getpwnam(TORRENT_USER).pw_uid, pwd.getpwnam(TORRENT_USER).pw_gid)
     run(["usermod", "-d", str(TORRENT_HOME), TORRENT_USER], capture_output=True)
     for d in QUARANTINE.iterdir():
-        if d.is_symlink():
-            d.unlink()
-            continue
-        os.lchown(d, 0, 0)
-        if not d.is_dir():
-            continue  # .last
-        os.chmod(d, 0o755)
-        for entry in d.iterdir():
-            if entry.is_symlink():
-                entry.unlink()
-            elif entry.name not in ("files", "extracted"):
-                os.lchown(entry, 0, 0)
-        try:
-            finished = load_meta(d)["status"] in ("downloaded", "scanned", "released")
-        except (OSError, ValueError, KeyError):
-            finished = False
-        if finished and (d / "files").is_dir():
-            run(["chown", "-R", "--no-dereference", "root:root", str(d / "files")])
+        secure_item_layout(d)
 
 
-UNPRIVILEGED = {"yara-scan": cmd_yara_scan, "disarm-pdf": cmd_disarm_pdf, "parse-torrent": cmd_parse_torrent,
-                "inspect": cmd_inspect}
+def secure_item_layout(d: Path) -> None:
+    """Take one download's folder back for root (see secure_layout)."""
+    if d.is_symlink():
+        d.unlink()
+        return
+    os.lchown(d, 0, 0)
+    if not d.is_dir():
+        return  # .last
+    os.chmod(d, 0o755)  # noqa: S103 - root-owned, readable by the torrent user
+    for entry in d.iterdir():
+        if entry.is_symlink():
+            entry.unlink()
+        elif entry.name not in ("files", "extracted"):
+            os.lchown(entry, 0, 0)
+    try:
+        finished = load_meta(d)["status"] in ("downloaded", "scanned", "released")
+    except (OSError, ValueError, KeyError):
+        finished = False
+    if finished and (d / "files").is_dir():
+        run(["chown", "-R", "--no-dereference", "root:root", str(d / "files")])
+
+
+UNPRIVILEGED = {
+    "yara-scan": cmd_yara_scan,
+    "disarm-pdf": cmd_disarm_pdf,
+    "parse-torrent": cmd_parse_torrent,
+    "inspect": cmd_inspect,
+}
 
 
 def agent_readable() -> None:
     """The torrent user runs this file for YARA and PDF clean-up (it holds no secrets).
-    VMs set up before that made its folder root-only."""
+    VMs set up before that made its folder root-only.
+    """
     folder = Path("/opt/safetorrent")
     if AGENT.parent == folder and folder.stat().st_mode & 0o777 != 0o755:
-        os.chmod(folder, 0o755)
+        os.chmod(folder, 0o755)  # noqa: S103 - the agent's folder: root-writable only
 
 
-def _terminate(_sig, _frame):
+def _terminate(_sig: int, _frame: object) -> NoReturn:
+    """Turn SIGTERM into KeyboardInterrupt so cleanup code runs."""
     raise KeyboardInterrupt
 
 
-def main() -> int:
-    signal.signal(signal.SIGTERM, _terminate)
+def build_parser() -> argparse.ArgumentParser:
+    """Return the command-line parser for every st-guest command."""
     p = argparse.ArgumentParser(prog="st-guest")
     p.add_argument("--json", action="store_true", help="machine-readable output (for the GUI)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -3152,8 +4098,7 @@ def main() -> int:
     rn = sub.add_parser("run")
     rn.add_argument("id")
     rn.add_argument("--scan-only", action="store_true")
-    for name in ("resume", "rescan", "report", "release-info", "manifest", "send", "purge", "stop", "item",
-                 "lookups"):
+    for name in ("resume", "rescan", "report", "release-info", "manifest", "send", "purge", "stop", "item", "lookups"):
         sub.add_parser(name).add_argument("id")
     al = sub.add_parser("apply-lookups")
     al.add_argument("id")
@@ -3177,19 +4122,43 @@ def main() -> int:
     ys = sub.add_parser("yara-scan")
     ys.add_argument("rules")
     ys.add_argument("roots", nargs="+")
-    args = p.parse_args()
+    return p
+
+
+def main() -> int:
+    """Command-line entry point for the VM agent."""
+    signal.signal(signal.SIGTERM, _terminate)
+    args = build_parser().parse_args()
     if args.cmd in UNPRIVILEGED:  # run by root as the torrent user, on hostile files: no root setup
         if os.geteuid() == 0 and args.cmd in ("parse-torrent", "inspect"):
             print(json.dumps({"error": "parsing steps never run as root"}))
             return 1
         return UNPRIVILEGED[args.cmd](args, {})
     handlers = {
-        "get": cmd_get, "add": cmd_add, "start": cmd_start, "run": cmd_run, "stop": cmd_stop,
-        "items": cmd_items, "item": cmd_item, "health": cmd_health, "doctor": cmd_health,
-        "resume": cmd_resume, "rescan": cmd_rescan, "report": cmd_report,
-        "release-info": cmd_release_info, "manifest": cmd_manifest, "send": cmd_send, "mark-released": cmd_mark_released, "purge": cmd_purge,
-        "list": cmd_list, "last": cmd_last, "vpn": cmd_vpn, "update": cmd_update, "refresh-defs": cmd_refresh_defs,
-        "lookups": cmd_lookups, "apply-lookups": cmd_apply_lookups,
+        "get": cmd_get,
+        "add": cmd_add,
+        "start": cmd_start,
+        "run": cmd_run,
+        "stop": cmd_stop,
+        "items": cmd_items,
+        "item": cmd_item,
+        "health": cmd_health,
+        "doctor": cmd_health,
+        "resume": cmd_resume,
+        "rescan": cmd_rescan,
+        "report": cmd_report,
+        "release-info": cmd_release_info,
+        "manifest": cmd_manifest,
+        "send": cmd_send,
+        "mark-released": cmd_mark_released,
+        "purge": cmd_purge,
+        "list": cmd_list,
+        "last": cmd_last,
+        "vpn": cmd_vpn,
+        "update": cmd_update,
+        "refresh-defs": cmd_refresh_defs,
+        "lookups": cmd_lookups,
+        "apply-lookups": cmd_apply_lookups,
     }
     try:
         if os.geteuid() != 0:

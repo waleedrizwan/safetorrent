@@ -2,6 +2,7 @@
 Downloads started from a terminal aren't systemd units, so the agent records
 the process working on each item; the GUI's status refresh and `start` must
 respect it. Runs anywhere: /proc and systemd are faked."""
+
 import argparse
 import contextlib
 import hashlib
@@ -40,8 +41,13 @@ class Base(unittest.TestCase):
     def make(self, item_id=ID, **meta):
         d = self.tmp / item_id
         d.mkdir(exist_ok=True)
-        base = {"id": item_id, "name": "Show", "status": "downloading", "added": "2026-10-28",
-                "precheck": {"verdict": "OK", "findings": []}}
+        base = {
+            "id": item_id,
+            "name": "Show",
+            "status": "downloading",
+            "added": "2026-10-28",
+            "precheck": {"verdict": "OK", "findings": []},
+        }
         st.save_meta(d, {**base, **meta})
         return d
 
@@ -91,8 +97,11 @@ class WorkerTracking(Base):
 
     def test_resume_and_rescan_refuse_too(self):
         self.terminal_download(status="scanning")
-        with mock.patch.object(st, "enforce"), mock.patch.object(st, "sync_inbox"), \
-                mock.patch.object(st, "load_config", return_value={}):
+        with (
+            mock.patch.object(st, "enforce"),
+            mock.patch.object(st, "sync_inbox"),
+            mock.patch.object(st, "load_config", return_value={}),
+        ):
             for cmd in (st.cmd_resume, st.cmd_rescan):
                 with self.subTest(cmd.__name__), self.assertRaisesRegex(st.StError, "already running"):
                     cmd(argparse.Namespace(id=ID), {})
@@ -104,8 +113,13 @@ class WorkerTracking(Base):
             del self.starts[pid]  # it exits, saving its state as aria2 stops
             meta = st.load_meta(self.tmp / ID)
             st.save_meta(self.tmp / ID, dict(meta, status="incomplete", error="Stopped."))
-        with mock.patch.object(st, "run"), mock.patch.object(st.os, "kill", side_effect=killed) as kill, \
-                mock.patch.object(st.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+
+        with (
+            mock.patch.object(st, "run"),
+            mock.patch.object(st.os, "kill", side_effect=killed) as kill,
+            mock.patch.object(st.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             st.cmd_stop(argparse.Namespace(id=ID, json=True), {})
         kill.assert_called_once_with(4242, signal.SIGTERM)
         meta = st.load_meta(self.tmp / ID)
@@ -142,6 +156,7 @@ class Listing(Base):
                     st.save_meta(d, {"id": ID, "status": "downloading", "phase": f"{n}-{i}" * 50})
             except Exception as e:  # pragma: no cover - reported below
                 errors.append(e)
+
         threads = [threading.Thread(target=writer, args=(n,)) for n in range(6)]
         for t in threads:
             t.start()
@@ -182,30 +197,41 @@ class ReleaseState(Base):
         vouched = dict(unvouched, level=st.INFO)  # trust_checksum: the publisher's own file
         self.assertEqual(self.release_info(scan={"verdict": "WARNING", "findings": [vouched]})[2], "WARNING")
         unscanned = {"level": st.WARN, "path": "big.iso", "msg": "too large", "unscanned": True}
-        self.assertEqual(self.release_info(scan={"verdict": "WARNING", "findings": [unvouched, unscanned]})[2],
-                         "UNSCANNED")
+        self.assertEqual(
+            self.release_info(scan={"verdict": "WARNING", "findings": [unvouched, unscanned]})[2], "UNSCANNED"
+        )
         flagged = {"level": st.DANGER, "path": "x.exe", "msg": "flagged"}
-        self.assertEqual(self.release_info(scan={"verdict": "SUSPICIOUS", "findings": [unvouched, flagged]})[2],
-                         "SUSPICIOUS")
+        self.assertEqual(
+            self.release_info(scan={"verdict": "SUSPICIOUS", "findings": [unvouched, flagged]})[2], "SUSPICIOUS"
+        )
 
     def test_get_records_no_release(self):
         """`safetorrent get --no-release` must stop the app's auto-release too."""
         health = {"checks": [{"id": "vpn", "state": "ok", "title": "VPN", "detail": ""}]}
-        args = argparse.Namespace(source="src.magnet", category=None, sha256=None, yes=True, force=False,
-                                  no_auto_release=True)
-        with mock.patch.object(st, "enforce", return_value=health), \
-                mock.patch.object(st, "inbox", return_value=self.tmp), \
-                mock.patch.object(st, "precheck", return_value=({"id": ID, "status": "scanned"}, {}, True)) as pre, \
-                mock.patch.object(st, "print_report"), contextlib.redirect_stdout(io.StringIO()):
+        args = argparse.Namespace(
+            source="src.magnet", category=None, sha256=None, yes=True, force=False, no_auto_release=True
+        )
+        with (
+            mock.patch.object(st, "enforce", return_value=health),
+            mock.patch.object(st, "inbox", return_value=self.tmp),
+            mock.patch.object(st, "precheck", return_value=({"id": ID, "status": "scanned"}, {}, True)) as pre,
+            mock.patch.object(st, "print_report"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             st.cmd_get(args, {})
         self.assertIs(pre.call_args.args[4], False)
 
     def scan(self, **meta):
         d = self.make(status="downloaded", category="media", **meta)
-        quiet = mock.patch.multiple(st, run=mock.DEFAULT, ensure_firewall=mock.DEFAULT,
-                                    walk_files=mock.Mock(return_value=[]),
-                                    extract_archives=mock.Mock(return_value=[]),
-                                    clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[]))
+        quiet = mock.patch.multiple(
+            st,
+            run=mock.DEFAULT,
+            ensure_firewall=mock.DEFAULT,
+            walk_files=mock.Mock(return_value=[]),
+            extract_archives=mock.Mock(return_value=[]),
+            clamav_scan=mock.Mock(return_value=[]),
+            virustotal=mock.Mock(return_value=[]),
+        )
         with quiet:
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
         return st.load_meta(d)["status"]
@@ -215,10 +241,16 @@ class ReleaseState(Base):
         note = st.finding(st.WARN, "Show/ep1.mkv", "couldn't be rebuilt")
         for _ in range(2):  # the scan, then a rescan
             disarm = mock.Mock(return_value=[note])
-            with mock.patch.multiple(st, run=mock.DEFAULT, ensure_firewall=mock.DEFAULT,
-                                     walk_files=mock.Mock(return_value=[]), extract_archives=mock.Mock(return_value=[]),
-                                     clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[]),
-                                     disarm=disarm):
+            with mock.patch.multiple(
+                st,
+                run=mock.DEFAULT,
+                ensure_firewall=mock.DEFAULT,
+                walk_files=mock.Mock(return_value=[]),
+                extract_archives=mock.Mock(return_value=[]),
+                clamav_scan=mock.Mock(return_value=[]),
+                virustotal=mock.Mock(return_value=[]),
+                disarm=disarm,
+            ):
                 st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
             meta = st.load_meta(d)
             self.assertIn(note, meta["scan"]["findings"])
@@ -229,36 +261,49 @@ class ReleaseState(Base):
         """7z runs as the torrent user, so what it unpacked must be taken away from it before ClamAV reads it."""
         d = self.make(status="downloaded", category="media")
         calls = []
-        with mock.patch.multiple(st, run=mock.Mock(side_effect=lambda cmd, **kw: calls.append(cmd)),
-                                 ensure_firewall=mock.DEFAULT, walk_files=mock.Mock(return_value=[]),
-                                 extract_archives=mock.Mock(side_effect=lambda *a, **kw: calls.append("7z") or []),
-                                 clamav_scan=mock.Mock(side_effect=lambda *a, **kw: calls.append("clamav") or []),
-                                 virustotal=mock.Mock(return_value=[])):
+        with mock.patch.multiple(
+            st,
+            run=mock.Mock(side_effect=lambda cmd, **kw: calls.append(cmd)),
+            ensure_firewall=mock.DEFAULT,
+            walk_files=mock.Mock(return_value=[]),
+            extract_archives=mock.Mock(side_effect=lambda *a, **kw: calls.append("7z") or []),
+            clamav_scan=mock.Mock(side_effect=lambda *a, **kw: calls.append("clamav") or []),
+            virustotal=mock.Mock(return_value=[]),
+        ):
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
         extracted = str(d / "extracted")
         lock = [["chown", "-R", "--no-dereference", "root:root", extracted], ["chmod", "-R", "a+rX,go-w", extracted]]
         i = calls.index("7z")
-        self.assertEqual(calls[i + 1:i + 4], lock + ["clamav"])
+        self.assertEqual(calls[i + 1 : i + 4], [*lock, "clamav"])
 
     def test_firewall_is_up_before_anything_unpacks(self):
         """rescan and --scan-only skip prepare(), and the rules are gone after a VM reboot."""
         d = self.make(status="downloaded", category="media")
         calls = []
-        with mock.patch.multiple(st, run=mock.DEFAULT, walk_files=mock.Mock(return_value=[]),
-                                 ensure_firewall=mock.Mock(side_effect=lambda vpn: calls.append(("firewall", vpn))),
-                                 extract_archives=mock.Mock(side_effect=lambda *a, **kw: calls.append("7z") or []),
-                                 clamav_scan=mock.Mock(side_effect=lambda *a, **kw: calls.append("clamav") or []),
-                                 virustotal=mock.Mock(return_value=[])):
+        with mock.patch.multiple(
+            st,
+            run=mock.DEFAULT,
+            walk_files=mock.Mock(return_value=[]),
+            ensure_firewall=mock.Mock(side_effect=lambda vpn: calls.append(("firewall", vpn))),
+            extract_archives=mock.Mock(side_effect=lambda *a, **kw: calls.append("7z") or []),
+            clamav_scan=mock.Mock(side_effect=lambda *a, **kw: calls.append("clamav") or []),
+            virustotal=mock.Mock(return_value=[]),
+        ):
             st.scan(d, st.load_meta(d), {"USE_VPN": "yes"}, quiet=True)
         self.assertEqual(calls, [("firewall", True), "7z", "clamav"])
 
     def test_archive_7z_flagged_is_not_reported_again_by_clamav(self):
         d = self.make(status="downloaded", category="media")
         locked = st.finding(st.DANGER, "a.zip", "password-protected archive", encrypted=True)
-        with mock.patch.multiple(st, run=mock.DEFAULT, ensure_firewall=mock.DEFAULT,
-                                 walk_files=mock.Mock(return_value=[]),
-                                 extract_archives=mock.Mock(return_value=[locked]),
-                                 clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[])):
+        with mock.patch.multiple(
+            st,
+            run=mock.DEFAULT,
+            ensure_firewall=mock.DEFAULT,
+            walk_files=mock.Mock(return_value=[]),
+            extract_archives=mock.Mock(return_value=[locked]),
+            clamav_scan=mock.Mock(return_value=[]),
+            virustotal=mock.Mock(return_value=[]),
+        ):
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
             self.assertEqual(st.clamav_scan.call_args.kwargs["flagged"], frozenset({"a.zip"}))
 
@@ -283,6 +328,7 @@ class StepUnits(unittest.TestCase):
             if cmd[0] == "systemd-run":
                 raise KeyboardInterrupt
             return subprocess.CompletedProcess(cmd, 0, "", "")
+
         with mock.patch.object(st, "run", side_effect=run), self.assertRaises(KeyboardInterrupt):
             st.run_step(["7z", "x", "a.zip"], "st-step-7z-abcdef0123-00000000")
         self.assertEqual(calls[-1], ["systemctl", "stop", "st-step-7z-abcdef0123-00000000"])
@@ -291,9 +337,11 @@ class StepUnits(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         calls = []
-        with mock.patch.object(st, "QUARANTINE", d), \
-                mock.patch.object(st, "run", side_effect=lambda cmd, **kw: calls.append(cmd)), \
-                contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.object(st, "QUARANTINE", d),
+            mock.patch.object(st, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             (d / ID).mkdir()
             st.save_meta(d / ID, {"id": ID, "status": "scanned"})
             st.cmd_stop(argparse.Namespace(id=ID, json=True), {})
@@ -309,10 +357,14 @@ class SpecialFiles(Base):
         (d / "files" / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         (d / "files" / "Show" / "link").symlink_to("/etc/passwd")
         (d / "files" / "Show" / "dirlink").symlink_to("/etc")
-        with mock.patch.multiple(st, run=mock.Mock(side_effect=lambda cmd, **kw: agent_step(cmd) or mock.MagicMock()),
-                                 ensure_firewall=mock.DEFAULT,
-                                 extract_archives=mock.Mock(return_value=[]),
-                                 clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[])):
+        with mock.patch.multiple(
+            st,
+            run=mock.Mock(side_effect=lambda cmd, **kw: agent_step(cmd) or mock.MagicMock()),
+            ensure_firewall=mock.DEFAULT,
+            extract_archives=mock.Mock(return_value=[]),
+            clamav_scan=mock.Mock(return_value=[]),
+            virustotal=mock.Mock(return_value=[]),
+        ):
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
         scan_ = st.load_meta(d)["scan"]
         danger = {f["path"] for f in scan_["findings"] if f["level"] == st.DANGER}
@@ -335,9 +387,14 @@ class Manifest(Base):
         (d / "files" / "Show").mkdir(parents=True)
         (d / "files" / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         (d / "files" / "Show" / "notes.txt").write_bytes(b"hello")
-        with mock.patch.multiple(st, run=mock.DEFAULT, ensure_firewall=mock.DEFAULT,
-                                 extract_archives=mock.Mock(return_value=[]),
-                                 clamav_scan=mock.Mock(return_value=[]), virustotal=mock.Mock(return_value=[])):
+        with mock.patch.multiple(
+            st,
+            run=mock.DEFAULT,
+            ensure_firewall=mock.DEFAULT,
+            extract_archives=mock.Mock(return_value=[]),
+            clamav_scan=mock.Mock(return_value=[]),
+            virustotal=mock.Mock(return_value=[]),
+        ):
             st.scan(d, st.load_meta(d), {"USE_VPN": "no"}, quiet=True)
         return d
 
@@ -350,12 +407,15 @@ class Manifest(Base):
     def test_scan_writes_a_manifest(self):
         d = self.scanned()
         files = d / "files"
-        want = {rel: [len((files / rel).read_bytes()), hashlib.sha256((files / rel).read_bytes()).hexdigest()]
-                for rel in ("Show/ep1.mkv", "Show/notes.txt")}
+        want = {
+            rel: [len((files / rel).read_bytes()), hashlib.sha256((files / rel).read_bytes()).hexdigest()]
+            for rel in ("Show/ep1.mkv", "Show/notes.txt")
+        }
         self.assertEqual(json.loads((d / "manifest.json").read_text()), want)
         self.assertEqual((d / "manifest.json").stat().st_mode & 0o777, 0o644)
-        self.assertEqual(st.load_meta(d)["scan"]["manifest"],
-                         hashlib.sha256((d / "manifest.json").read_bytes()).hexdigest())
+        self.assertEqual(
+            st.load_meta(d)["scan"]["manifest"], hashlib.sha256((d / "manifest.json").read_bytes()).hexdigest()
+        )
         self.assertEqual(self.manifest(), want)
 
     def test_tampered_or_missing_manifest_is_refused(self):
@@ -390,11 +450,15 @@ class Update(unittest.TestCase):
         def run(cmd, **kw):
             calls.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        with mock.patch.object(st, "run", side_effect=run), mock.patch.object(st, "cmd_health", return_value=0), \
-                mock.patch.object(st, "prepare", return_value=None) as prepare, \
-                mock.patch.object(st, "update_yara_rules", return_value=None) as yara_update, \
-                mock.patch.object(st, "update_extra_signatures", return_value=None), \
-                contextlib.redirect_stdout(io.StringIO()):
+
+        with (
+            mock.patch.object(st, "run", side_effect=run),
+            mock.patch.object(st, "cmd_health", return_value=0),
+            mock.patch.object(st, "prepare", return_value=None) as prepare,
+            mock.patch.object(st, "update_yara_rules", return_value=None) as yara_update,
+            mock.patch.object(st, "update_extra_signatures", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             st.cmd_update(argparse.Namespace(json=False), {})
         yara_update.assert_called_once()
         prepare.assert_called_once()  # VPN up first: DNS only works through it
@@ -407,12 +471,16 @@ class Update(unittest.TestCase):
         self.assertIn("install -y -qq --no-install-recommends ffmpeg python3-pikepdf python3-yara", apt[0][-1])
 
     def test_missing_tools_block_downloads_until_update(self):
-        with mock.patch.object(st.shutil, "which", return_value=None), \
-             mock.patch.object(st, "python_module_ok", return_value=True):
+        with (
+            mock.patch.object(st.shutil, "which", return_value=None),
+            mock.patch.object(st, "python_module_ok", return_value=True),
+        ):
             state, *_rest, fix = st.tools_check()
         self.assertEqual((state, fix), ("block", "update"))
-        with mock.patch.object(st.shutil, "which", return_value="/usr/bin/ffmpeg"), \
-             mock.patch.object(st, "python_module_ok", side_effect=lambda m: m != "yara"):
+        with (
+            mock.patch.object(st.shutil, "which", return_value="/usr/bin/ffmpeg"),
+            mock.patch.object(st, "python_module_ok", side_effect=lambda m: m != "yara"),
+        ):
             self.assertEqual(st.missing_packages(), ["python3-yara"])
             with mock.patch.object(st, "python_module_ok", return_value=True):
                 self.assertEqual(st.tools_check()[0], "ok")

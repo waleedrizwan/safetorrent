@@ -1,6 +1,6 @@
-"""Hold programs back from a release, and strip execute bits (D-1, H-7, H-8).
+r"""Hold programs back from a release, and strip execute bits (D-1, H-7, H-8).
 
-    sandbox-exec -f receive.sb -D STAGE=<stage> \\
+    sandbox-exec -f receive.sb -D STAGE=<stage> \
         /usr/bin/python3 -I programs.py <stage> hold|program
 
 Programs never leave the VM through a normal release; `release <id> --program` is the
@@ -20,6 +20,7 @@ program: keeps everything, and keeps +x only on a Mach-O file or a bundle that p
 
 Nothing here opens or runs the files' code. Runs on macOS's own Python 3.9.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -30,14 +31,17 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 st_spec = importlib.util.spec_from_file_location(
-    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py")
-assert st_spec and st_spec.loader
+    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py"
+)
+if not (st_spec and st_spec.loader):
+    raise ImportError("cannot load vm/st-guest.py")
 st = importlib.util.module_from_spec(st_spec)
 st_spec.loader.exec_module(st)
 
-PROGRAM_MAGIC = tuple(m for m, _desc in st.EXEC_MAGIC) + (b"#!", b"xar!")
+PROGRAM_MAGIC = (*tuple(m for m, _desc in st.EXEC_MAGIC), b"#!", b"xar!")
 MACHO = tuple(m for m, desc in st.EXEC_MAGIC if "macOS" in desc)
 TIMEOUT = 120
 
@@ -48,11 +52,12 @@ def bundle_root(rel: str) -> str | None:
     for i, p in enumerate(parts[:-1]):
         ext = p.lower().rstrip(". ").rsplit(".", 1)[-1] if "." in p.lstrip(".") else ""
         if ext in st.BUNDLES:
-            return "/".join(parts[:i + 1])
+            return "/".join(parts[: i + 1])
     return None
 
 
 def is_disk_image(path: Path) -> bool:
+    """Return True if the file ends with a UDIF (.dmg) trailer."""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -66,6 +71,7 @@ def is_disk_image(path: Path) -> bool:
 
 
 def is_program(stage: Path, rel: str) -> bool:
+    """Return True if the staged path is a program, by extension or by magic bytes."""
     if st.kind_of(st.ext_of(rel)) == "exec":
         return True
     try:
@@ -88,6 +94,7 @@ def programs(stage: Path) -> list[str]:
 
 
 def strip_exec(path: Path) -> None:
+    """Remove every execute bit from a file, or from everything under a folder."""
     if path.is_symlink():
         return
     if path.is_dir():
@@ -100,19 +107,25 @@ def strip_exec(path: Path) -> None:
 
 
 def tool(*cmd: str) -> int:
+    """Run a macOS tool quietly and return its exit status (127 if it couldn't run)."""
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL).returncode
+        return subprocess.run(
+            cmd, capture_output=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL, check=False
+        ).returncode
     except (OSError, subprocess.TimeoutExpired):
         return 99
 
 
 def trusted_code(path: Path) -> bool:
     """Both Apple checks pass: a valid, strict signature, and Gatekeeper accepts it."""
-    return (tool("/usr/bin/codesign", "--verify", "--strict", str(path)) == 0
-            and tool("/usr/sbin/spctl", "--assess", "--type", "execute", str(path)) == 0)
+    return (
+        tool("/usr/bin/codesign", "--verify", "--strict", str(path)) == 0
+        and tool("/usr/sbin/spctl", "--assess", "--type", "execute", str(path)) == 0
+    )
 
 
-def hold(stage: Path) -> dict:
+def hold(stage: Path) -> dict[str, Any]:
+    """Move programs out of a normal release and strip execute bits from what is left."""
     held = programs(stage)
     for rel in held:
         p = stage / rel
@@ -124,7 +137,8 @@ def hold(stage: Path) -> dict:
     return {"held": held}
 
 
-def program(stage: Path) -> dict:
+def program(stage: Path) -> dict[str, Any]:
+    """Keep only the programs of a `release --program`, after the Mac's own checks."""
     keep: list[str] = []
     for rel in programs(stage):
         p = stage / rel

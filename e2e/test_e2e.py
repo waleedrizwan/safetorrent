@@ -35,9 +35,11 @@ PORT = 8731
 INTERNET = os.environ.get("SAFETORRENT_E2E_INTERNET") == "1"
 REAL_CONF_DIR = Path.home() / ".config" / "safetorrent"
 DEBIAN_BT = "https://cdimage.debian.org/debian-cd/current/arm64/bt-cd/"
-SINTEL_MAGNET = ("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel"
-                 "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
-                 "&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969")
+SINTEL_MAGNET = (
+    "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel"
+    "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969"
+)
 
 INFO, WARN, DANGER, INFECTED = range(4)
 
@@ -50,8 +52,16 @@ used_ids: set = set()
 
 
 def sh(cmd, timeout=600, check=True, **kw) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                         stdin=subprocess.DEVNULL, **kw)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        **kw,
+        check=False,
+    )
     if check and res.returncode != 0:
         raise AssertionError(f"{cmd} exited {res.returncode}\n{res.stdout}\n{res.stderr}")
     return res
@@ -99,15 +109,16 @@ def setUpModule():
     conf = (REAL_CONF_DIR / "config").read_text() if (REAL_CONF_DIR / "config").exists() else ""
     # Media rebuilding is off except in its own test, so the others can compare released
     # files byte for byte with the torrents'.
-    conf = re.sub(r"(?m)^\s*(DOWNLOAD_DIR|DISARM_MEDIA)=.*\n?", "", conf) + f"\nDOWNLOAD_DIR={released}\nDISARM_MEDIA=no\n"
+    conf = (
+        re.sub(r"(?m)^\s*(DOWNLOAD_DIR|DISARM_MEDIA)=.*\n?", "", conf) + f"\nDOWNLOAD_DIR={released}\nDISARM_MEDIA=no\n"
+    )
     (conf_dir / "config").write_text(conf)
     (conf_dir / "config").chmod(0o600)
     if (REAL_CONF_DIR / "wg0.conf").exists():
         # A link, not a copy: the VPN key stays where it is. (Without it, the push
         # would tell the VM to drop its VPN config.)
         (conf_dir / "wg0.conf").symlink_to(REAL_CONF_DIR / "wg0.conf")
-    env = dict(os.environ, HOME=str(tmp / "home"),
-               LIMA_HOME=os.environ.get("LIMA_HOME", str(Path.home() / ".lima")))
+    env = dict(os.environ, HOME=str(tmp / "home"), LIMA_HOME=os.environ.get("LIMA_HOME", str(Path.home() / ".lima")))
 
     st("start", timeout=300)
     health = st("health", timeout=300, check=False)
@@ -116,9 +127,11 @@ def setUpModule():
 
     sh(["limactl", "copy", str(Path(__file__).with_name("vm_fixtures.py")), f"{VM}:/tmp/vm_fixtures.py"], env=env)
     vm(f"python3 /tmp/vm_fixtures.py build {WORK} {PORT} && rm /tmp/vm_fixtures.py", timeout=300)
-    vm("systemctl stop st-e2e-web 2>/dev/null; systemctl reset-failed st-e2e-web 2>/dev/null; "
-       f"systemd-run --quiet --unit st-e2e-web -p User=nobody -p WorkingDirectory={WORK}/www "
-       f"python3 -m http.server --bind 127.0.0.1 {PORT}")
+    vm(
+        "systemctl stop st-e2e-web 2>/dev/null; systemctl reset-failed st-e2e-web 2>/dev/null; "
+        f"systemd-run --quiet --unit st-e2e-web -p User=nobody -p WorkingDirectory={WORK}/www "
+        f"python3 -m http.server --bind 127.0.0.1 {PORT}"
+    )
     torrents = tmp / "torrents"
     sh(["limactl", "copy", "-r", f"{VM}:{WORK}/torrents", str(torrents)], env=env)
     manifest = json.loads((torrents / "manifest.json").read_text())
@@ -165,6 +178,7 @@ class Isolation(unittest.TestCase):
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
+
         server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Quiet)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -211,7 +225,8 @@ class Isolation(unittest.TestCase):
             f"          'touch {base}/b/files/x && echo OTHER-WRITE; '\n"
             "          'curl -s -m 5 -o /dev/null https://example.com && echo NETWORK')\n"
             "argv = st.torrent_unit(['sh', '-c', script], st.step_unit('e2e'), *st.offline_sandbox('1G', own))\n"
-            "sys.exit(subprocess.run(argv, stdin=subprocess.DEVNULL).returncode)\n")
+            "sys.exit(subprocess.run(argv, stdin=subprocess.DEVNULL).returncode)\n"
+        )
         vm(f"mkdir -p {base}/a/extracted {base}/b/files && chown torrent:torrent {base}/a/extracted {base}/b/files")
         vm(f"cat > {base}/probe.py <<'EOF'\n{probe}EOF")
         out = vm(f"python3 {base}/probe.py", check=False).stdout
@@ -275,8 +290,11 @@ class LocalTorrents(unittest.TestCase):
         dest = released / meta["name"]
         self.assertTrue(dest.is_dir(), res.stdout)
         expected = manifest["st-e2e-clean-clip"]["files"]
-        got = {p.relative_to(dest).as_posix(): sh(["shasum", "-a", "256", str(p)]).stdout.split()[0]
-               for p in dest.rglob("*") if p.is_file()}
+        got = {
+            p.relative_to(dest).as_posix(): sh(["shasum", "-a", "256", str(p)]).stdout.split()[0]
+            for p in dest.rglob("*")
+            if p.is_file()
+        }
         self.assertEqual(got, expected)
         for rel in expected:
             attr = sh(["xattr", "-p", "com.apple.quarantine", str(dest / rel)], check=False)
@@ -293,11 +311,15 @@ class LocalTorrents(unittest.TestCase):
         self.assertEqual(meta["scan"]["verdict"], "CLEAN", self.output)
         self.assertTrue(any("rebuilt 3" in f["msg"] for f in meta["scan"]["findings"]), meta["scan"]["findings"])
         files = f"/srv/quarantine/{meta['id']}/files/ST-E2E Real Media"
-        streams = vm(f"ffprobe -v error -show_entries stream=codec_type -of csv=p=0 '{files}/episode.mkv'").stdout.split()
+        streams = vm(
+            f"ffprobe -v error -show_entries stream=codec_type -of csv=p=0 '{files}/episode.mkv'"
+        ).stdout.split()
         self.assertEqual(sorted(streams), ["audio", "video"])  # the attached font is gone
-        pdf = vm("python3 -c 'import pikepdf, sys; p = pikepdf.open(sys.argv[1]); "
-                 "print(len(p.pages), \"/OpenAction\" in p.Root, \"/EmbeddedFiles\" in p.Root.get(\"/Names\", {}))' "
-                 f"'{files}/notes.pdf'").stdout.split()
+        pdf = vm(
+            "python3 -c 'import pikepdf, sys; p = pikepdf.open(sys.argv[1]); "
+            'print(len(p.pages), "/OpenAction" in p.Root, "/EmbeddedFiles" in p.Root.get("/Names", {}))\' '
+            f"'{files}/notes.pdf'"
+        ).stdout.split()
         self.assertEqual(pdf, ["1", "False", "False"])
         self.assertNotIn("[Fonts]", vm(f"cat '{files}/episode.ass'").stdout)
 

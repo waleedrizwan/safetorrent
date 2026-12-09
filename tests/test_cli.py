@@ -1,5 +1,6 @@
 """Tests for `safetorrent release`, the step that copies files onto the Mac.
 Runs the real bash script against a fake `limactl` that plays the VM."""
+
 import hashlib
 import io
 import json
@@ -74,10 +75,15 @@ class Release(unittest.TestCase):
         (self.vm_files / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         self.log = self.tmp / "limactl.log"
         self.downloads = self.home / "Downloads" / "SafeTorrents.noindex"
-        self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                    "FAKE_LOG": str(self.log), "FAKE_VM_FILES": str(self.vm_files),
-                    # Terminal's default. macOS's bash 3.2 reads "$var…" as one long name under UTF-8.
-                    "LC_ALL": "en_US.UTF-8"}
+        self.env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_LOG": str(self.log),
+            "FAKE_VM_FILES": str(self.vm_files),
+            # Terminal's default. macOS's bash 3.2 reads "$var…" as one long name under UTF-8.
+            "LC_ALL": "en_US.UTF-8",
+        }
 
     def expired_hold(self, verdict):
         """The 24-hour hold (S-3) as already over, for the verdict the VM reports."""
@@ -89,8 +95,14 @@ class Release(unittest.TestCase):
         if hold_over:
             self.expired_hold(verdict)
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, status, verdict, auto, name])
-        return subprocess.run([str(ROOT / "safetorrent"), "release", RID, *args], env=self.env,
-                              capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            [str(ROOT / "safetorrent"), "release", RID, *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -140,14 +152,17 @@ class Release(unittest.TestCase):
     def test_no_wait_skips_only_the_day(self):
         res = self.release("scanned", "CLEAN", "Show", "--no-wait", hold_over=False)
         self.assertNotIn("is held until", res.stderr)
-        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(),
-                         ["lookups", "refresh-defs", "rescan", "lookups"])
+        self.assertEqual(
+            Path(str(self.log) + ".vm").read_text().split(), ["lookups", "refresh-defs", "rescan", "lookups"]
+        )
 
     def test_api_keys_stay_on_the_mac(self):
         conf = self.home / ".config" / "safetorrent" / "config"
         conf.parent.mkdir(parents=True)
         conf.write_text(f"VT_API_KEY={'a' * 64}\n  export ANTHROPIC_API_KEY='sk-secret'\nSEED_MINUTES=5\n")
-        subprocess.run([str(ROOT / "safetorrent"), "vpn"], env=self.env, capture_output=True, text=True, timeout=30)
+        subprocess.run(
+            [str(ROOT / "safetorrent"), "vpn"], env=self.env, capture_output=True, text=True, timeout=30, check=False
+        )
         pushed = Path(str(self.log) + ".pushed") / "config"
         self.assertEqual(pushed.read_text(), "SEED_MINUTES=5\n")
         self.assertNotIn("a" * 64, self.log.read_text())  # nor on any command line
@@ -221,8 +236,18 @@ class Release(unittest.TestCase):
 
     def test_unsafe_names_from_the_vm_are_refused(self):
         # The VM is untrusted: a compromised one could aim the copy at ~/Library/LaunchAgents.
-        for name in ("../../Library/LaunchAgents/x.plist", "..", ".", ".hidden", "a/b", "",
-                     "Show\x1b]52;c;x\x07", "Show\x7f", "x" * 256, "é" * 128):
+        for name in (
+            "../../Library/LaunchAgents/x.plist",
+            "..",
+            ".",
+            ".hidden",
+            "a/b",
+            "",
+            "Show\x1b]52;c;x\x07",
+            "Show\x7f",
+            "x" * 256,
+            "é" * 128,
+        ):
             with self.subTest(name=name):
                 self.log.unlink(missing_ok=True)
                 self.assert_refused(self.release("scanned", "CLEAN", name), "unsafe name")
@@ -232,8 +257,14 @@ class Release(unittest.TestCase):
             with self.subTest(rid=rid):
                 self.log.unlink(missing_ok=True)
                 self.env["FAKE_RELEASE_INFO"] = "\t".join([rid, "scanned", "CLEAN", "auto", "Show"])
-                res = subprocess.run([str(ROOT / "safetorrent"), "release", RID], env=self.env,
-                                     capture_output=True, text=True, timeout=30)
+                res = subprocess.run(
+                    [str(ROOT / "safetorrent"), "release", RID],
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
                 self.assert_refused(res, "invalid id")
 
     def test_unknown_verdict_or_auto_field_is_refused(self):
@@ -317,8 +348,16 @@ class Release(unittest.TestCase):
         self.env["FAKE_SLEEP"] = "1"
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, "scanned", "CLEAN", "auto", "Show"])
         self.expired_hold("CLEAN")
-        procs = [subprocess.Popen([str(ROOT / "safetorrent"), "release", RID], env=self.env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        procs = [
+            subprocess.Popen(
+                [str(ROOT / "safetorrent"), "release", RID],
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
         results = [(p.wait(30), p.stderr.read()) for p in procs]
         for p in procs:
             p.stdout.close()
@@ -346,9 +385,15 @@ class Release(unittest.TestCase):
         conf.mkdir(parents=True)
         (conf / "config").write_text("DOWNLOAD_DIR=Downloads/Here\n")
         self.expired_hold("CLEAN")
-        res = subprocess.run([str(ROOT / "safetorrent"), "release", RID], env=dict(
-            self.env, FAKE_RELEASE_INFO="\t".join([RID, "scanned", "CLEAN", "auto", "Show"])),
-            cwd=self.tmp, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(
+            [str(ROOT / "safetorrent"), "release", RID],
+            env=dict(self.env, FAKE_RELEASE_INFO="\t".join([RID, "scanned", "CLEAN", "auto", "Show"])),
+            cwd=self.tmp,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
         self.assertIn("full path", res.stderr)
         self.assertFalse((self.tmp / "Downloads").exists())
 
@@ -448,7 +493,9 @@ class Release(unittest.TestCase):
         paths = [dest, *dest.rglob("*")]
         self.assertGreater(len(paths), 4)
         for p in paths:
-            flag = subprocess.run(["xattr", "-p", "com.apple.quarantine", str(p)], capture_output=True, text=True)
+            flag = subprocess.run(
+                ["xattr", "-p", "com.apple.quarantine", str(p)], capture_output=True, text=True, check=False
+            )
             self.assertEqual(flag.returncode, 0, f"no quarantine flag on {p}")
             self.assertIn(";safetorrent;", flag.stdout)
 
@@ -468,12 +515,20 @@ class Release(unittest.TestCase):
         # ...unless --program is given too.
         res = self.release("scanned", "CLEAN", "Show", "--force", "--program", "--again")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertTrue(any(p.name.startswith("Show") and (p / "Codec_Installer.exe").exists()
-                            for p in self.downloads.iterdir()))
+        self.assertTrue(
+            any(p.name.startswith("Show") and (p / "Codec_Installer.exe").exists() for p in self.downloads.iterdir())
+        )
 
     def test_rebuild_asks_first(self):
-        res = subprocess.run([str(ROOT / "safetorrent"), "rebuild"], env=self.env, capture_output=True, text=True,
-                             timeout=30, stdin=subprocess.DEVNULL)
+        res = subprocess.run(
+            [str(ROOT / "safetorrent"), "rebuild"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("rebuild --yes", res.stderr)
         self.assertFalse(any("delete" in c for c in self.calls()))

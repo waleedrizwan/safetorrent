@@ -23,7 +23,7 @@ from pathlib import Path
 PIECE = 16 * 1024
 
 # Split so this file itself never contains the EICAR string (scanners would flag it).
-EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
 
 def bencode(v) -> bytes:
@@ -43,9 +43,14 @@ def bencode(v) -> bytes:
 def png() -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
     raw = b"".join(b"\x00" + b"\x80\x40\x20" * 8 for _ in range(8))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes.fromhex("0000000800000008080200000000"))
-            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", bytes.fromhex("0000000800000008080200000000"))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
 
 
 def mkv(size: int) -> bytes:
@@ -68,25 +73,57 @@ def real_media(scratch: Path) -> dict:
     font = scratch / "font.ttf"
     font.write_bytes(b"not really a font")
     video = scratch / "episode.mkv"
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=2:s=320x240",
-                    "-f", "lavfi", "-i", "sine=d=2", "-c:v", "libx264", "-c:a", "aac", "-attach", str(font),
-                    "-metadata:s:t", "mimetype=application/x-truetype-font", "-fflags", "+bitexact",
-                    "-y", str(video)], check=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=d=2:s=320x240",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-attach",
+            str(font),
+            "-metadata:s:t",
+            "mimetype=application/x-truetype-font",
+            "-fflags",
+            "+bitexact",
+            "-y",
+            str(video),
+        ],
+        check=True,
+    )
     import pikepdf
+
     pdf = pikepdf.new()
     pdf.add_blank_page()
     pdf.Root.OpenAction = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert('e2e')"))
     hidden = pdf.make_stream(b"a file hidden inside the PDF")
     hidden.Type = pikepdf.Name.EmbeddedFile
-    pdf.Root.Names = pikepdf.Dictionary(EmbeddedFiles=pikepdf.Dictionary(Names=[
-        "hidden.txt", pikepdf.Dictionary(Type=pikepdf.Name.Filespec, F="hidden.txt", EF=pikepdf.Dictionary(F=hidden))]))
+    pdf.Root.Names = pikepdf.Dictionary(
+        EmbeddedFiles=pikepdf.Dictionary(
+            Names=[
+                "hidden.txt",
+                pikepdf.Dictionary(Type=pikepdf.Name.Filespec, F="hidden.txt", EF=pikepdf.Dictionary(F=hidden)),
+            ]
+        )
+    )
     pdf.save(scratch / "notes.pdf", deterministic_id=True)
     return {
         "episode.mkv": video.read_bytes(),
         "notes.pdf": (scratch / "notes.pdf").read_bytes(),
         "episode.ass": b"[Script Info]\nTitle: e2e\n\n[V4+ Styles]\nStyle: Default,Arial\n\n[Fonts]\n"
-                       b"fontname: hidden.ttf\nM8BADBYTES\n\n[Events]\n"
-                       b"Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n",
+        b"fontname: hidden.ttf\nM8BADBYTES\n\n[Events]\n"
+        b"Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n",
     }
 
 
@@ -154,10 +191,9 @@ def build(work: Path, port: int) -> None:
             blob += data
             entries.append({"length": len(data), "path": rel.split("/")})
             hashes[rel] = hashlib.sha256(data).hexdigest()
-        pieces = b"".join(hashlib.sha1(blob[i:i + PIECE]).digest() for i in range(0, len(blob), PIECE))
+        pieces = b"".join(hashlib.sha1(blob[i : i + PIECE]).digest() for i in range(0, len(blob), PIECE))
         info = {"name": name, "piece length": PIECE, "pieces": pieces, "files": entries}
-        torrent = bencode({"info": info, "url-list": [f"http://127.0.0.1:{port}/"],
-                           "created by": "safetorrent e2e"})
+        torrent = bencode({"info": info, "url-list": [f"http://127.0.0.1:{port}/"], "created by": "safetorrent e2e"})
         slug = name.lower().replace(" ", "-")
         (torrents / f"{slug}.torrent").write_bytes(torrent)
         infohash = hashlib.sha1(bencode(info)).hexdigest()

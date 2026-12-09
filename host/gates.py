@@ -11,6 +11,7 @@ failure. Prints each failure and exits 1 if there is any, 0 otherwise.
 
 Runs on macOS's own Python 3.9.
 """
+
 from __future__ import annotations
 
 import ipaddress
@@ -20,10 +21,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 VM = "safetorrent"
 MIN_LIMA = (2, 3, 0)
-MAX_HANDSHAKE_AGE = 180      # WireGuard re-handshakes every 2 minutes on a live tunnel
+MAX_HANDSHAKE_AGE = 180  # WireGuard re-handshakes every 2 minutes on a live tunnel
 MAX_DEFS_AGE_DAYS = 7
 SEAL_MAX_AGE_DAYS = 30
 IP_URL = "https://api.ipify.org"
@@ -49,24 +51,29 @@ echo "exit_ip=$ip"
 PRIVATE4 = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10"
 
 
-def parse_version(text: str) -> tuple | None:
+def parse_version(text: str) -> tuple[Any, ...] | None:
+    """Return the first x.y.z version number in text, or None."""
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
     return tuple(int(x) for x in m.groups()) if m else None
 
 
 def lima_gate(version_text: str) -> str | None:
+    """Return why this Lima version can't be used, or None if it can."""
     v = parse_version(version_text)
     if v is None:
         return "couldn't tell which Lima version is installed"
     if v < MIN_LIMA:
-        return (f"Lima {'.'.join(map(str, v))} is too old: 2.3.0 or later is needed to keep the VM away from "
-                "the Mac's own services. Run: brew upgrade lima, then safetorrent rebuild")
+        return (
+            f"Lima {'.'.join(map(str, v))} is too old: 2.3.0 or later is needed to keep the VM away from "
+            "the Mac's own services. Run: brew upgrade lima, then safetorrent rebuild"
+        )
     return None
 
 
 def vm_config_gate(yaml_text: str) -> str | None:
     """The VM's own copy of its config (Lima keeps it in the instance folder) must be
-    sealed: plain mode (no guest agent, mounts or port forwards) and no host loopback."""
+    sealed: plain mode (no guest agent, mounts or port forwards) and no host loopback.
+    """
     if not yaml_text:
         return "couldn't read the VM's Lima config"
     plain = re.search(r"(?m)^plain:\s*true\s*(#.*)?$", yaml_text)
@@ -74,9 +81,11 @@ def vm_config_gate(yaml_text: str) -> str | None:
     mounts = re.search(r"(?m)^mounts:\s*\[\]\s*(#.*)?$", yaml_text)
     qdisk = re.search(r"(?m)^additionalDisks:\s*\n(?:[ \t]+#.*\n)*-[ \t]+name:[ \t]*\"?stq\"?\s*$", yaml_text)
     if not (plain and loopback and mounts and qdisk):
-        return ("the VM was built without full isolation (plain mode, no host loopback, no mounts, a separate "
-                "quarantine disk). "
-                "Rebuild it: safetorrent rebuild")
+        return (
+            "the VM was built without full isolation (plain mode, no host loopback, no mounts, a separate "
+            "quarantine disk). "
+            "Rebuild it: safetorrent rebuild"
+        )
     return None
 
 
@@ -96,14 +105,16 @@ def seal_gate(sealed_at_text: str, sealed_exists: bool, revert_failed: bool, mac
 
 
 def config_value(raw: str) -> str:
+    """Return a config value with surrounding quotes or a trailing comment removed."""
     raw = raw.strip()
     if raw[:1] in ("'", '"'):
         return raw[1:].split(raw[0], 1)[0]
     return raw.split(" #", 1)[0].strip()
 
 
-def read_config(path: Path) -> dict:
-    out: dict = {}
+def read_config(path: Path) -> dict[str, Any]:
+    """Read a KEY=value config file; a missing or unreadable file reads as empty."""
+    out: dict[str, Any] = {}
     try:
         text = path.read_text(errors="replace")
     except OSError:
@@ -115,17 +126,21 @@ def read_config(path: Path) -> dict:
     return out
 
 
-def vpn_config_gate(cfg: dict, wg_conf_exists: bool) -> str | None:
+def vpn_config_gate(cfg: dict[str, Any], wg_conf_exists: bool) -> str | None:
+    """Return why the VPN setup isn't ready for downloads, or None."""
     if cfg.get("USE_VPN", "").lower() not in ("yes", "true", "1"):
-        return ("the VPN is required for downloads: import a WireGuard config with "
-                "safetorrent vpn-import <file> (it switches USE_VPN on)")
+        return (
+            "the VPN is required for downloads: import a WireGuard config with "
+            "safetorrent vpn-import <file> (it switches USE_VPN on)"
+        )
     if not wg_conf_exists:
         return "USE_VPN is on but there is no WireGuard config: safetorrent vpn-import <file>"
     return None
 
 
-def parse_facts(text: str) -> dict:
-    facts: dict = {"ipt4": [], "ipt6": []}
+def parse_facts(text: str) -> dict[str, Any]:
+    """Parse the key=value facts the VM prints about its network and definitions."""
+    facts: dict[str, Any] = {"ipt4": [], "ipt6": []}
     for line in (text or "").splitlines():
         key, sep, value = line.partition("=")
         if not sep:
@@ -137,11 +152,13 @@ def parse_facts(text: str) -> dict:
     return facts
 
 
-def as_int(value) -> int | None:
+def as_int(value: object) -> int | None:
+    """Return value as an int if it is a short string of digits, else None."""
     return int(value) if isinstance(value, str) and re.fullmatch(r"\d{1,12}", value) else None
 
 
-def tunnel_gate(facts: dict) -> str | None:
+def tunnel_gate(facts: dict[str, Any]) -> str | None:
+    """Return why the VM's WireGuard tunnel can't be trusted right now, or None."""
     if facts.get("wg") != "up":
         return "the VPN tunnel (wg0) isn't up in the VM"
     hs, now = as_int(facts.get("handshake")), as_int(facts.get("now"))
@@ -150,9 +167,10 @@ def tunnel_gate(facts: dict) -> str | None:
     return None
 
 
-def firewall_gate(facts: dict) -> str | None:
+def firewall_gate(facts: dict[str, Any]) -> str | None:
     """IPv4: the torrent user's chain blocks private ranges, has the tunnel, and ends in
-    the kill switch. IPv6: everything but loopback is rejected."""
+    the kill switch. IPv6: everything but loopback is rejected.
+    """
     rules = facts.get("ipt4") or []
     blocked = {n for r in rules if r.startswith("-A ST_OUT -d ") and "-j REJECT" in r for n in r.split()[3].split(",")}
     if not set(PRIVATE4.split(",")) <= blocked:
@@ -162,13 +180,18 @@ def firewall_gate(facts: dict) -> str | None:
     if "-A ST_OUT -o wg0 -j RETURN" not in rules:
         return "the VM's firewall has no rule for the VPN tunnel"
     rules6 = [r for r in facts.get("ipt6") or [] if r.startswith("-A ")]
-    if rules6 != ["-A ST_OUT -o lo -j RETURN"] + rules6[1:] or not rules6 or \
-            not rules6[-1].startswith("-A ST_OUT -j REJECT") or len(rules6) != 2:
+    if (
+        rules6 != ["-A ST_OUT -o lo -j RETURN", *rules6[1:]]
+        or not rules6
+        or not rules6[-1].startswith("-A ST_OUT -j REJECT")
+        or len(rules6) != 2
+    ):
         return "the VM's firewall lets the downloader use IPv6"
     return None
 
 
-def defs_gate(facts: dict, mac_now: float) -> str | None:
+def defs_gate(facts: dict[str, Any], mac_now: float) -> str | None:
+    """Return why the VM's virus definitions are missing or too old, or None."""
     defs = as_int(facts.get("defs"))
     if defs is None:
         return "the VM's virus definitions are missing"
@@ -179,6 +202,7 @@ def defs_gate(facts: dict, mac_now: float) -> str | None:
 
 
 def public_ip(text: str) -> str | None:
+    """Return the text as a public IP address string, or None if it isn't one."""
     try:
         ip = ipaddress.ip_address((text or "").strip())
     except ValueError:
@@ -187,6 +211,7 @@ def public_ip(text: str) -> str | None:
 
 
 def leak_gate(exit_ip_text: str, mac_ip_text: str) -> str | None:
+    """Return why the leak test failed (the VM's exit IP is the Mac's own), or None."""
     exit_ip, mac_ip = public_ip(exit_ip_text), public_ip(mac_ip_text)
     if exit_ip is None:
         return "couldn't confirm the downloader's exit IP through the VPN (leak test didn't finish)"
@@ -197,27 +222,53 @@ def leak_gate(exit_ip_text: str, mac_ip_text: str) -> str | None:
     return None
 
 
-def evaluate(*, lima_version: str, vm_yaml: str, cfg: dict, wg_conf_exists: bool, facts_text: str,
-             mac_ip: str, mac_now: float, sealed_at: str = "", sealed_exists: bool = False,
-             revert_failed: bool = False) -> list:
+def evaluate(  # noqa: PLR0913 - keyword-only: one fact per gate
+    *,
+    lima_version: str,
+    vm_yaml: str,
+    cfg: dict[str, Any],
+    wg_conf_exists: bool,
+    facts_text: str,
+    mac_ip: str,
+    mac_now: float,
+    sealed_at: str = "",
+    sealed_exists: bool = False,
+    revert_failed: bool = False,
+) -> list[Any]:
+    """Run every gate and return the reasons downloads must not start (empty means go)."""
     facts = parse_facts(facts_text)
-    gates = [lima_gate(lima_version), vm_config_gate(vm_yaml),
-             seal_gate(sealed_at, sealed_exists, revert_failed, mac_now), vpn_config_gate(cfg, wg_conf_exists),
-             tunnel_gate(facts), firewall_gate(facts), defs_gate(facts, mac_now),
-             leak_gate(facts.get("exit_ip", ""), mac_ip)]
+    gates = [
+        lima_gate(lima_version),
+        vm_config_gate(vm_yaml),
+        seal_gate(sealed_at, sealed_exists, revert_failed, mac_now),
+        vpn_config_gate(cfg, wg_conf_exists),
+        tunnel_gate(facts),
+        firewall_gate(facts),
+        defs_gate(facts, mac_now),
+        leak_gate(facts.get("exit_ip", ""), mac_ip),
+    ]
     return [g for g in gates if g]
 
 
 def sh(*cmd: str, timeout: int = TIMEOUT) -> str:
+    """Run a command and return its stdout ("" if it fails or times out)."""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                             stdin=subprocess.DEVNULL)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return res.stdout if res.returncode == 0 else ""
 
 
 def main() -> int:
+    """Gather the facts, run the gates and print any failures; exit status 1 means blocked."""
     home = Path(os.environ.get("HOME", "~")).expanduser()
     conf_dir = home / ".config" / "safetorrent"
     vm_dir = sh("limactl", "list", "--format", "{{.Dir}}", VM).strip()

@@ -1,6 +1,7 @@
 """Scan tests for the VM agent: archive extraction and ClamAV. 7z is replaced by
 a fake that "unpacks" archives from a table and clamscan by canned results, so
 these run anywhere."""
+
 import argparse
 import contextlib
 import fcntl
@@ -48,7 +49,7 @@ class Fake7z:
             cmd = cmd[4:]
         if cmd[0] == "systemd-run":
             self.assertIn("User=torrent", cmd)
-            cmd = cmd[cmd.index("--") + 1:]
+            cmd = cmd[cmd.index("--") + 1 :]
         if cmd[0] == "mkdir":
             Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -120,8 +121,11 @@ class ExtractArchives(unittest.TestCase):
         def during():
             st.shutil.disk_usage.return_value = Usage(0, 0, GB // 2)
             self.assertTrue(stopped.wait(5), "the extraction was never stopped")
-        with mock.patch.object(st, "stop_unit", side_effect=lambda _unit: stopped.set()), \
-             mock.patch.object(st, "DISK_POLL_SECONDS", 0.01):
+
+        with (
+            mock.patch.object(st, "stop_unit", side_effect=lambda _unit: stopped.set()),
+            mock.patch.object(st, "DISK_POLL_SECONDS", 0.01),
+        ):
             out, _ = self.extract({"a.zip": {"files": {"x.bin": b"7 bytes"}, "during": during}}, [("a.zip", 100)])
         self.assertEqual(self.at(out, "a.zip")[0]["level"], st.DANGER)
         self.assertIn("filling the VM's disk", self.at(out, "a.zip")[0]["msg"])
@@ -133,8 +137,18 @@ class ExtractArchives(unittest.TestCase):
         stop.assert_not_called()
 
     def test_only_first_volume_of_multipart(self):
-        names = ["m.part1.rar", "m.part2.rar", "m.part10.rar", "old.rar", "old.r00", "old.r01",
-                 "s.7z.001", "s.7z.002", "z.zip", "z.z01"]
+        names = [
+            "m.part1.rar",
+            "m.part2.rar",
+            "m.part10.rar",
+            "old.rar",
+            "old.r00",
+            "old.r01",
+            "s.7z.001",
+            "s.7z.002",
+            "z.zip",
+            "z.z01",
+        ]
         archives = {n: {"files": {"ok.txt": b"hi"}} for n in names}
         _out, fake = self.extract(archives, [(n, 10) for n in names])
         self.assertEqual(sorted(fake.extracted), ["m.part1.rar", "old.rar", "s.7z.001", "z.zip"])
@@ -155,21 +169,32 @@ class ExtractArchives(unittest.TestCase):
         self.assertEqual(self.at(out, "outer.zip.d/inner.zip.d/evil.lnk")[0]["level"], st.DANGER)
 
     def test_stops_after_three_levels(self):
-        archives = {"a.zip": {"files": {"b.zip": b"z"}}, "b.zip": {"files": {"c.zip": b"z"}},
-                    "c.zip": {"files": {"d.zip": b"z"}}, "d.zip": {"files": {"x.lnk": b"x"}}}
+        archives = {
+            "a.zip": {"files": {"b.zip": b"z"}},
+            "b.zip": {"files": {"c.zip": b"z"}},
+            "c.zip": {"files": {"d.zip": b"z"}},
+            "d.zip": {"files": {"x.lnk": b"x"}},
+        }
         _out, fake = self.extract(archives, [("a.zip", 100)])
         self.assertEqual(fake.extracted, ["a.zip", "b.zip", "c.zip"])
 
     def test_archives_past_the_depth_limit_are_a_warning(self):
-        archives = {"a.zip": {"files": {"b.zip": b"z"}}, "b.zip": {"files": {"c.zip": b"z"}},
-                    "c.zip": {"files": {"d.zip": b"z"}}, "d.zip": {"files": {"x.lnk": b"x"}}}
+        archives = {
+            "a.zip": {"files": {"b.zip": b"z"}},
+            "b.zip": {"files": {"c.zip": b"z"}},
+            "c.zip": {"files": {"d.zip": b"z"}},
+            "d.zip": {"files": {"x.lnk": b"x"}},
+        }
         out, _ = self.extract(archives, [("a.zip", 100)])
         deep = [f for f in out if "nested more than 3 deep" in f["msg"]]
         self.assertEqual([(f["path"], f["level"]) for f in deep], [("a.zip.d/b.zip.d/c.zip", st.WARN)], out)
 
     def test_three_levels_with_nothing_deeper_is_not_a_warning(self):
-        archives = {"a.zip": {"files": {"b.zip": b"z"}}, "b.zip": {"files": {"c.zip": b"z"}},
-                    "c.zip": {"files": {"x.txt": b"x"}}}
+        archives = {
+            "a.zip": {"files": {"b.zip": b"z"}},
+            "b.zip": {"files": {"c.zip": b"z"}},
+            "c.zip": {"files": {"x.txt": b"x"}},
+        }
         out, _ = self.extract(archives, [("a.zip", 100)])
         self.assertFalse(any("nested" in f["msg"] for f in out), out)
 
@@ -179,15 +204,19 @@ class ExtractArchives(unittest.TestCase):
 
     def test_root_never_creates_folders_inside_extracted(self):
         # Root's `install -d -o torrent` follows a planted symlink and gives its target to the torrent user.
-        archives = {"a.zip": {"files": {"b.zip": b"z"}}, "b.zip": {"files": {"c.zip": b"z"}},
-                    "c.zip": {"files": {"x.txt": b"x"}}}
+        archives = {
+            "a.zip": {"files": {"b.zip": b"z"}},
+            "b.zip": {"files": {"c.zip": b"z"}},
+            "c.zip": {"files": {"x.txt": b"x"}},
+        }
         _out, fake = self.extract(archives, [("a.zip", 100)])
         self.assertEqual(fake.extracted, ["a.zip", "b.zip", "c.zip"])
         inside = str(self.tmp / "extracted")
         for cmd in fake.commands:
             if any(a.startswith(inside) for a in cmd if not a.startswith("-o")):
                 as_torrent = cmd[:4] == ["runuser", "-u", "torrent", "--"] or (
-                    cmd[0] == "systemd-run" and "User=torrent" in cmd)
+                    cmd[0] == "systemd-run" and "User=torrent" in cmd
+                )
                 self.assertTrue(as_torrent, cmd)
         mkdirs = [c for c in fake.commands if "mkdir" in c]
         self.assertEqual(len(mkdirs), 3)
@@ -226,12 +255,18 @@ class ExtractArchives(unittest.TestCase):
                     out_dir = Path(next(a for a in cmd if a.startswith("-o"))[2:])
                     (out_dir / "inner.zip.d").symlink_to(victim)
                 return res
+
         fake = Planting({"outer.zip": {"files": {"inner.zip": b"z"}}, "inner.zip": {"files": {"x.txt": b"x"}}})
         (self.root / "outer.zip").write_bytes(b"archive")
         with mock.patch.object(st, "run", side_effect=fake):
             out = st.extract_archives(self.tmp, [("outer.zip", 100)], self.root, {"MAX_EXTRACT_GB": 20}, "media")
-        self.assertTrue(any(f["level"] == st.DANGER and "possible tampering" in f["msg"]
-                            for f in self.at(out, "outer.zip.d/inner.zip")), out)
+        self.assertTrue(
+            any(
+                f["level"] == st.DANGER and "possible tampering" in f["msg"]
+                for f in self.at(out, "outer.zip.d/inner.zip")
+            ),
+            out,
+        )
         self.assertEqual(fake.extracted, ["outer.zip"])
         self.assertEqual(list(victim.iterdir()), [])
 
@@ -247,8 +282,7 @@ class ExtractArchives(unittest.TestCase):
         self.assertEqual(fake.extracted, [])
 
     def test_failed_extraction(self):
-        out, _ = self.extract({"a.rar": {"files": {"part.mkv": b"x"}, "rc": 2, "out": "Data error"}},
-                              [("a.rar", 100)])
+        out, _ = self.extract({"a.rar": {"files": {"part.mkv": b"x"}, "rc": 2, "out": "Data error"}}, [("a.rar", 100)])
         self.assertEqual(self.at(out, "a.rar")[0]["level"], st.WARN)
         self.assertIs(self.at(out, "a.rar")[0]["unscanned"], True)  # only partly scanned: needs --force
         out, _ = self.extract({"b.rar": {"rc": 2, "out": "ERROR: Wrong password : x.exe"}}, [("b.rar", 100)])
@@ -311,16 +345,26 @@ class ClamAV(unittest.TestCase):
     def test_extra_signatures_are_suspicious_not_infected(self):
         """Sanesecurity's lists are good but less vetted than ClamAV's own, so a hit holds the
         download (SUSPICIOUS) rather than calling it INFECTED."""
-        out = self.scan(clam(1, self.line("files/a.docm", "Sanesecurity.Badmacro.Doc.ramf")
-                             + self.line("files/b.js", "winnow.compromised.ts.jsexploit.2")))
+        out = self.scan(
+            clam(
+                1,
+                self.line("files/a.docm", "Sanesecurity.Badmacro.Doc.ramf")
+                + self.line("files/b.js", "winnow.compromised.ts.jsexploit.2"),
+            )
+        )
         self.assertEqual([f["level"] for f in out], [st.DANGER, st.DANGER])
         self.assertIn("Sanesecurity", out[0]["msg"])
         self.assertIn("--allmatch", self.cmd)
 
     def test_clamavs_own_detection_wins_over_an_extra_list(self):
         """With --allmatch both are reported; the file is INFECTED, said once."""
-        out = self.scan(clam(1, self.line("files/eicar.com", "winnow.malware.test.eicar.com.UNOFFICIAL")
-                             + self.line("files/eicar.com", "Eicar-Signature")))
+        out = self.scan(
+            clam(
+                1,
+                self.line("files/eicar.com", "winnow.malware.test.eicar.com.UNOFFICIAL")
+                + self.line("files/eicar.com", "Eicar-Signature"),
+            )
+        )
         self.assertEqual([(f["level"], f["msg"]) for f in out], [(st.INFECTED, "ClamAV detected Eicar-Signature")])
         self.assertIn("--alert-exceeds-max=yes", self.cmd)
 
@@ -329,7 +373,12 @@ class ClamAV(unittest.TestCase):
         self.assertEqual(out, [st.finding(st.INFECTED, "Show/a.exe", "ClamAV detected Win.Trojan.Agent")])
 
     def test_crash_kill_or_missing_binary_is_never_clean(self):
-        for rc, err in ((137, ""), (-9, ""), (127, "runuser: failed to execute clamscan"), (2, "ERROR: Can't open file")):
+        for rc, err in (
+            (137, ""),
+            (-9, ""),
+            (127, "runuser: failed to execute clamscan"),
+            (2, "ERROR: Can't open file"),
+        ):
             with self.subTest(rc=rc):
                 out = self.scan(clam(rc, "", err))
                 self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
@@ -345,8 +394,13 @@ class ClamAV(unittest.TestCase):
         self.assertTrue(out[0]["unscanned"])
 
     def test_oversized_videos_dont_hold_a_movie_back(self):
-        out = self.scan(clam(2, self.line("files/Film/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
-                             + self.line("files/Film/extras.mp4", "Heuristics.Limits.Exceeded.MaxScanSize")))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/Film/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
+                + self.line("files/Film/extras.mp4", "Heuristics.Limits.Exceeded.MaxScanSize"),
+            )
+        )
         self.assertEqual(self.verdict(out), "CLEAN", out)
         self.assertIn("2 media file(s)", out[0]["msg"])
 
@@ -356,14 +410,24 @@ class ClamAV(unittest.TestCase):
         self.assertEqual(out, [])
 
     def test_size_limit_plus_a_real_error_is_incomplete(self):
-        out = self.scan(clam(2, self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize"),
-                             "LibClamAV Warning: old database\nLibClamAV Error: cli_scanfile: out of memory"))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize"),
+                "LibClamAV Warning: old database\nLibClamAV Error: cli_scanfile: out of memory",
+            )
+        )
         self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
         self.assertIn("out of memory", out[-1]["msg"])
 
     def test_detection_alongside_size_limit(self):
-        out = self.scan(clam(2, self.line("files/a.exe", "Win.Trojan.X")
-                             + self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/a.exe", "Win.Trojan.X")
+                + self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize"),
+            )
+        )
         self.assertEqual(self.verdict(out), "INFECTED")
         self.assertFalse(any("didn't finish" in f["msg"] for f in out))
 
@@ -375,9 +439,11 @@ class ClamAV(unittest.TestCase):
 
     def test_renamed_or_deeply_nested_locked_archive_is_not_clean(self):
         # The three bypasses from the audit: ClamAV catches each one, and 7z's check doesn't.
-        for rel, sig in (("files/data.dat", "Heuristics.Encrypted.Zip"),
-                         ("files/setup.bin", "Heuristics.Encrypted.7Zip"),
-                         ("extracted/a.zip.d/b.zip.d/c.zip.d/d.zip", "Heuristics.Encrypted.Zip")):
+        for rel, sig in (
+            ("files/data.dat", "Heuristics.Encrypted.Zip"),
+            ("files/setup.bin", "Heuristics.Encrypted.7Zip"),
+            ("extracted/a.zip.d/b.zip.d/c.zip.d/d.zip", "Heuristics.Encrypted.Zip"),
+        ):
             with self.subTest(rel=rel):
                 out = self.scan(clam(1, self.line(rel, sig)))
                 self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
@@ -385,8 +451,13 @@ class ClamAV(unittest.TestCase):
                 self.assertFalse(any("didn't finish" in f["msg"] for f in out), out)
 
     def test_locked_archive_next_to_a_big_video_still_finishes(self):
-        out = self.scan(clam(1, self.line("files/extras.dat", "Heuristics.Encrypted.Zip")
-                             + self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")))
+        out = self.scan(
+            clam(
+                1,
+                self.line("files/extras.dat", "Heuristics.Encrypted.Zip")
+                + self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize"),
+            )
+        )
         self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
         self.assertFalse(any("didn't finish" in f["msg"] for f in out), out)
 
@@ -409,16 +480,29 @@ class ClamAV(unittest.TestCase):
         # Reproduced in the VM: a mode-000 file in an archive, next to a movie ClamAV skips for size.
         film = self.put("files/Film/big.mkv")
         codec = self.put("extracted/extras.tar.d/codec.exe")
-        out = self.scan(clam(2, self.line("files/Film/big.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
-                             + f"{film}: Virus(es) detected ERROR\n" + f"{codec}: Access denied\n"))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/Film/big.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
+                + f"{film}: Virus(es) detected ERROR\n"
+                + f"{codec}: Access denied\n",
+            )
+        )
         self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
-        self.assertIn(st.finding(st.DANGER, "extras.tar.d/codec.exe", "wasn't virus-scanned (ClamAV couldn't read it)"), out)
+        self.assertIn(
+            st.finding(st.DANGER, "extras.tar.d/codec.exe", "wasn't virus-scanned (ClamAV couldn't read it)"), out
+        )
 
     def test_unreadable_file_with_no_output_at_all_is_not_clean(self):
         film = self.put("files/Film/big.mkv")
         self.put("extracted/extras.tar.d/codec.exe")
-        out = self.scan(clam(2, self.line("files/Film/big.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
-                             + f"{film}: Virus(es) detected ERROR\n"))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/Film/big.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
+                + f"{film}: Virus(es) detected ERROR\n",
+            )
+        )
         self.assertEqual(self.verdict(out), "SUSPICIOUS", out)
         self.assertEqual([f["path"] for f in out if f["level"] == st.DANGER], ["extras.tar.d/codec.exe"])
 
@@ -440,16 +524,23 @@ class ClamAV(unittest.TestCase):
         a, b, e = self.put("files/Show/a.exe"), self.put("files/Show/x: OK"), self.put("files/empty", b"")
         film = self.put("files/Show/film.mkv")
         (self.d / "files" / "Show" / "link").symlink_to("a.exe")
-        out = self.scan(clam(2, f"{a}: OK\n{b}: OK\n{e}: Empty file\n{self.d}/files/Show/link: Symbolic link\n"
-                             + self.line("files/Show/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
-                             + f"{film}: Virus(es) detected ERROR\n"))
+        out = self.scan(
+            clam(
+                2,
+                f"{a}: OK\n{b}: OK\n{e}: Empty file\n{self.d}/files/Show/link: Symbolic link\n"
+                + self.line("files/Show/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
+                + f"{film}: Virus(es) detected ERROR\n",
+            )
+        )
         self.assertEqual(self.verdict(out), "CLEAN", out)
 
     def scan_names(self, names, stdout):
         # macOS won't create names that aren't UTF-8, so give the scan the walk the VM would see.
         (self.d / "files").mkdir(exist_ok=True)
+
         def walk(root):
             return [(n, 1) for n in names] if root.name == "files" else []
+
         with mock.patch.object(st, "walk_files", side_effect=walk):
             return self.scan(clam(0, stdout))
 
@@ -465,8 +556,13 @@ class ClamAV(unittest.TestCase):
 
     def test_unknown_output_line_is_an_error(self):
         film = self.put("files/film.mkv")
-        out = self.scan(clam(2, self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
-                             + f"{film}: Virus(es) detected ERROR\nsomething unexpected\n"))
+        out = self.scan(
+            clam(
+                2,
+                self.line("files/film.mkv", "Heuristics.Limits.Exceeded.MaxFileSize")
+                + f"{film}: Virus(es) detected ERROR\nsomething unexpected\n",
+            )
+        )
         self.assertIn("didn't finish", out[-1]["msg"])
 
     def test_scans_take_turns(self):
@@ -485,20 +581,29 @@ class TrustChecksum(unittest.TestCase):
     def test_only_the_verified_file_and_its_contents(self):
         def unscanned(p):
             return st.finding(st.WARN, p, "too large", unscanned=True)
-        findings = [st.finding(st.INFO, "os.iso", "matches ✓", verified=True),
-                    unscanned("os.iso"), unscanned("os.iso.d/casper/filesystem.squashfs"),
-                    unscanned("os.iso.dx/other.bin"), unscanned("extra.exe"),
-                    st.finding(st.WARN, "os.iso.d/x.lnk", "not a size problem")]
+
+        findings = [
+            st.finding(st.INFO, "os.iso", "matches ✓", verified=True),
+            unscanned("os.iso"),
+            unscanned("os.iso.d/casper/filesystem.squashfs"),
+            unscanned("os.iso.dx/other.bin"),
+            unscanned("extra.exe"),
+            st.finding(st.WARN, "os.iso.d/x.lnk", "not a size problem"),
+        ]
         st.trust_checksum(findings)
         self.assertEqual([f["level"] for f in findings], [st.INFO, st.INFO, st.INFO, st.WARN, st.WARN, st.WARN])
 
     def test_programs_virustotal_never_saw_inside_the_verified_file(self):
         def unvouched(p):
             return st.finding(st.WARN, p, "program never seen by VirusTotal", unvouched=True)
-        findings = [st.finding(st.INFO, "os.iso", "matches ✓", verified=True),
-                    unvouched("os.iso.d/EFI/boot/bootaa64.efi"), unvouched("extra/setup.exe"),
-                    st.finding(st.DANGER, "os.iso.d/EFI/boot/grubaa64.efi", "flagged by 1/70 engines"),
-                    st.finding(st.INFECTED, "os.iso.d/tool.exe", "ClamAV detected Win.Trojan.Agent")]
+
+        findings = [
+            st.finding(st.INFO, "os.iso", "matches ✓", verified=True),
+            unvouched("os.iso.d/EFI/boot/bootaa64.efi"),
+            unvouched("extra/setup.exe"),
+            st.finding(st.DANGER, "os.iso.d/EFI/boot/grubaa64.efi", "flagged by 1/70 engines"),
+            st.finding(st.INFECTED, "os.iso.d/tool.exe", "ClamAV detected Win.Trojan.Agent"),
+        ]
         st.trust_checksum(findings)
         self.assertEqual([f["level"] for f in findings], [st.INFO, st.INFO, st.WARN, st.DANGER, st.INFECTED])
         self.assertEqual(st.SCAN_VERDICT[st.max_level(findings[:2])], "CLEAN")
@@ -525,20 +630,25 @@ class Yara(unittest.TestCase):
         def run(cmd, **kw):
             calls.append(cmd)
             return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+
         with mock.patch.object(st, "run", side_effect=run):
             out = st.yara_scan(self.d)
         return out, calls
 
     def test_match_is_danger_with_the_rule_name(self):
-        line = json.dumps({"path": str(self.d / "extracted" / "a.zip.d" / "x.exe"),
-                           "rules": [{"rule": "MAL_Stealer", "description": "an info stealer"}]})
+        line = json.dumps(
+            {
+                "path": str(self.d / "extracted" / "a.zip.d" / "x.exe"),
+                "rules": [{"rule": "MAL_Stealer", "description": "an info stealer"}],
+            }
+        )
         out, calls = self.scan(line + "\n")
         self.assertEqual([(f["level"], f["path"]) for f in out], [(st.DANGER, "a.zip.d/x.exe")])
         self.assertIn("MAL_Stealer (an info stealer)", out[0]["msg"])
         # Run as the torrent user, offline, in its own throwaway unit.
         self.assertIn("User=torrent", calls[0])
         self.assertIn("IPAddressDeny=any", calls[0])
-        self.assertEqual(calls[0][calls[0].index("--") + 1:][3], "yara-scan")
+        self.assertEqual(calls[0][calls[0].index("--") + 1 :][3], "yara-scan")
 
     def test_many_rules_are_summarised(self):
         line = json.dumps({"path": str(self.d / "files" / "x"), "rules": [{"rule": f"R{i}"} for i in range(5)]})
@@ -551,7 +661,7 @@ class Yara(unittest.TestCase):
         self.assertIn("could not load rules", out[0]["msg"])
 
     def test_garbage_lines_from_the_scanner_are_ignored(self):
-        out, _ = self.scan("not json\n{\"path\": 5}\n")
+        out, _ = self.scan('not json\n{"path": 5}\n')
         self.assertEqual(out, [])
 
     def test_no_rules_yet(self):
@@ -572,6 +682,7 @@ class Yara(unittest.TestCase):
                 seen.append(Path(filepath).name)
                 hit = type("M", (), {"rule": "Bad", "meta": {"description": "bad"}})
                 return [hit] if filepath.endswith(".exe") else []
+
         fake = type(sys)("yara")
         fake.load = lambda _path: Rules()
         fake.Error = Exception
@@ -588,8 +699,10 @@ class Subtitles(unittest.TestCase):
         self.assertEqual(st.sanitize_subtitle(srt, "srt"), b"1\n00:00:01,000 --> 00:00:02,000\nHello [31mthere\n")
 
     def test_ass_drops_embedded_fonts_and_pictures(self):
-        ass = (b"[Script Info]\nTitle: x\n\n[V4+ Styles]\nStyle: Default,Arial\n\n[Fonts]\nfontname: evil.ttf\n"
-               b"M8@#$%^\n\n[Graphics]\nfilename: x.png\nABCD\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n")
+        ass = (
+            b"[Script Info]\nTitle: x\n\n[V4+ Styles]\nStyle: Default,Arial\n\n[Fonts]\nfontname: evil.ttf\n"
+            b"M8@#$%^\n\n[Graphics]\nfilename: x.png\nABCD\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n"
+        )
         out = st.sanitize_subtitle(ass, "ass")
         self.assertNotIn(b"evil.ttf", out)
         self.assertNotIn(b"x.png", out)
@@ -600,7 +713,9 @@ class Subtitles(unittest.TestCase):
         cp1251 = "1\n00:00:01,000 --> 00:00:02,000\nПривет\n".encode("cp1251")
         self.assertEqual(st.sanitize_subtitle(cp1251, "srt"), cp1251)
         utf16 = "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\x07\n".encode("utf-16")
-        self.assertEqual(st.sanitize_subtitle(utf16, "srt").decode("utf-16"), "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n")
+        self.assertEqual(
+            st.sanitize_subtitle(utf16, "srt").decode("utf-16"), "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n"
+        )
 
     def test_huge_lines_are_cut(self):
         self.assertEqual(len(st.sanitize_subtitle(b"A" * 10**6, "srt")), st.SUB_MAX_LINE)
@@ -627,7 +742,7 @@ class Disarm(unittest.TestCase):
         if cmd[0] == "install":
             Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        inner = cmd[cmd.index("--") + 1:]
+        inner = cmd[cmd.index("--") + 1 :]
         if self.fail_on and self.fail_on in " ".join(inner):
             return subprocess.CompletedProcess(cmd, 1, "", "Invalid data found when processing input")
         src = inner[-2] if inner[0].endswith("python3") else inner[inner.index("-i") + 1]
@@ -654,11 +769,13 @@ class Disarm(unittest.TestCase):
         self.assertIn("rebuilt 4", out[-1]["msg"])
         self.assertEqual(oct(video.stat().st_mode & 0o777), "0o644")
         self.assertFalse((self.d / "disarm").exists())
-        self.assertEqual(sorted(p.name for p in (self.d / "files" / "Show").iterdir()),
-                         ["cover.jpg", "ep1.mkv", "ep1.srt", "notes.pdf", "readme.txt"])  # no temp files left
+        self.assertEqual(
+            sorted(p.name for p in (self.d / "files" / "Show").iterdir()),
+            ["cover.jpg", "ep1.mkv", "ep1.srt", "notes.pdf", "readme.txt"],
+        )  # no temp files left
         steps = [c for c in self.commands if c[0] == "systemd-run"]
         self.assertTrue(all("User=torrent" in c and "IPAddressDeny=any" in c for c in steps))
-        ffmpeg = next(c[c.index("--") + 1:] for c in steps if "ffmpeg" in c and "ep1.mkv" in " ".join(c))
+        ffmpeg = next(c[c.index("--") + 1 :] for c in steps if "ffmpeg" in c and "ep1.mkv" in " ".join(c))
         self.assertNotIn("0:t", " ".join(ffmpeg))  # attachments (fonts) aren't copied
         self.assertEqual(ffmpeg[ffmpeg.index("-c") + 1], "copy")
 

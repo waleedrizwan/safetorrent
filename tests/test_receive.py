@@ -1,5 +1,6 @@
 """Tests for host/receive.py, which unpacks the VM's tar stream on the Mac. The VM
 is untrusted, so the stream is built here with every kind of hostile member."""
+
 import io
 import json
 import os
@@ -51,12 +52,18 @@ class Receive(unittest.TestCase):
         self.manifest.write_text(json.dumps({"x": [total, "0" * 64]}))
 
     def receive(self, data: bytes, *prefix: str) -> subprocess.CompletedProcess:
-        return subprocess.run([*prefix, sys.executable, "-I", str(RECEIVE), str(self.stage), str(self.manifest)],
-                              input=data, capture_output=True, timeout=60)
+        return subprocess.run(
+            [*prefix, sys.executable, "-I", str(RECEIVE), str(self.stage), str(self.manifest)],
+            input=data,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
 
     def tree(self, root: Path) -> dict:
-        return {p.relative_to(root).as_posix(): (p.read_bytes() if p.is_file() else None)
-                for p in sorted(root.rglob("*"))}
+        return {
+            p.relative_to(root).as_posix(): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))
+        }
 
     def test_hostile_tar_members_are_refused(self):
         escape = self.tmp / "out" / "escaped"
@@ -65,8 +72,10 @@ class Receive(unittest.TestCase):
             "nested parent": [("Show/../../escaped", tarfile.REGTYPE, b"x")],
             "absolute": [(str(escape), tarfile.REGTYPE, b"x")],
             "symlink": [("Show", tarfile.DIRTYPE, b""), ("Show/Subs", tarfile.SYMTYPE, str(self.tmp).encode())],
-            "symlink then write through it": [("link", tarfile.SYMTYPE, str(self.tmp / "out").encode()),
-                                              ("link/escaped", tarfile.REGTYPE, b"x")],
+            "symlink then write through it": [
+                ("link", tarfile.SYMTYPE, str(self.tmp / "out").encode()),
+                ("link/escaped", tarfile.REGTYPE, b"x"),
+            ],
             "hardlink": [("a", tarfile.REGTYPE, b"x"), ("b", tarfile.LNKTYPE, b"a")],
             "fifo": [("pipe", tarfile.FIFOTYPE, b"")],
             "char device": [("dev", tarfile.CHRTYPE, b"")],
@@ -111,8 +120,12 @@ class Receive(unittest.TestCase):
 
     def test_normal_tree_round_trips(self):
         src = self.tmp / "src"
-        files = {"Show/ep1.mkv": b"\x1a\x45\xdf\xa3video", "Show/Extras/Amélie 日本語 🎬.srt": b"subs",
-                 "Show/App.app/Contents/run": b"#!/bin/sh\n", "Show/empty.txt": b""}
+        files = {
+            "Show/ep1.mkv": b"\x1a\x45\xdf\xa3video",
+            "Show/Extras/Amélie 日本語 🎬.srt": b"subs",
+            "Show/App.app/Contents/run": b"#!/bin/sh\n",
+            "Show/empty.txt": b"",
+        }
         for rel, data in files.items():
             (src / rel).parent.mkdir(parents=True, exist_ok=True)
             (src / rel).write_bytes(data)
@@ -130,15 +143,21 @@ class Receive(unittest.TestCase):
         target = Path.home() / f".safetorrent-sandbox-test-{os.getpid()}"
         self.addCleanup(lambda: target.unlink() if target.exists() else None)
         stage = os.path.realpath(self.stage)
-        probe = (f"open({str(target)!r}, 'w').write('x')")
-        res = subprocess.run([SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}",
-                              "/usr/bin/python3", "-I", "-c", probe], capture_output=True, text=True, timeout=60)
+        probe = f"open({str(target)!r}, 'w').write('x')"
+        res = subprocess.run(
+            [SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}", "/usr/bin/python3", "-I", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Operation not permitted", res.stderr)
         self.assertFalse(target.exists())
         # The real receiver works under the same profile.
-        res = self.receive(tar_of([("a.mkv", tarfile.REGTYPE, b"x")]),
-                           SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}")
+        res = self.receive(
+            tar_of([("a.mkv", tarfile.REGTYPE, b"x")]), SANDBOX_EXEC, "-f", str(PROFILE), "-D", f"STAGE={stage}"
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.stage / "a.mkv").read_bytes(), b"x")
 

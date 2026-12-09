@@ -3,6 +3,7 @@ folder; the torrent user (aria2, 7z, ClamAV) only gets files/ and extracted/.
 Otherwise a compromised parser could forge meta.json (a fake CLEAN verdict gets
 auto-released) or plant symlinks for root to write through. Runs anywhere:
 ownership changes are recorded rather than made."""
+
 import json
 import os
 import shutil
@@ -90,32 +91,56 @@ class ParsingRunsAsTheTorrentUser(Base):
 
 
 class ParserAnswersAreChecked(unittest.TestCase):
-    GOOD = {"name": "x", "infohash": "a" * 40, "category": "media", "private": False,
-            "files": [["x/a.mkv", 5]], "total": 5}
+    GOOD = {
+        "name": "x",
+        "infohash": "a" * 40,
+        "category": "media",
+        "private": False,
+        "files": [["x/a.mkv", 5]],
+        "total": 5,
+    }
 
     def test_good_torrent_answer(self):
         self.assertEqual(st.checked_torrent(dict(self.GOOD))["files"], [("x/a.mkv", 5)])
 
     def test_bad_torrent_answers(self):
-        for bad in ({"infohash": "../../etc"}, {"infohash": "A" * 40}, {"total": 6}, {"files": [["a", -1]]},
-                    {"files": [["a", True]]}, {"category": "evil"}, {"name": 5}, {"private": "no"}):
-            with self.subTest(bad):
-                with self.assertRaises(ValueError):
-                    st.checked_torrent({**self.GOOD, **bad})
+        for bad in (
+            {"infohash": "../../etc"},
+            {"infohash": "A" * 40},
+            {"total": 6},
+            {"files": [["a", -1]]},
+            {"files": [["a", True]]},
+            {"category": "evil"},
+            {"name": 5},
+            {"private": "no"},
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                st.checked_torrent({**self.GOOD, **bad})
 
     def test_bad_findings(self):
         good = {"level": 1, "path": "a", "msg": "m"}
         self.assertEqual(st.checked_findings([good, {**good, "unscanned": True}]), [good, {**good, "unscanned": True}])
-        for bad in ([{**good, "level": 9}], [{**good, "level": True}], [{**good, "extra": 1}],
-                    [{**good, "unvouched": False}], [{**good, "msg": None}], "x", [1]):
-            with self.subTest(bad):
-                with self.assertRaises(ValueError):
-                    st.checked_findings(bad)
+        for bad in (
+            [{**good, "level": 9}],
+            [{**good, "level": True}],
+            [{**good, "extra": 1}],
+            [{**good, "unvouched": False}],
+            [{**good, "msg": None}],
+            "x",
+            [1],
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                st.checked_findings(bad)
 
     @unittest.skipUnless(os.geteuid() == 0, "needs root to show the refusal")
     def test_parsing_steps_refuse_to_run_as_root(self):
-        res = subprocess.run(["python3", "-I", str(st.AGENT), "inspect", "--root=/nonexistent", "--category=media"],
-                             capture_output=True, text=True, timeout=30)
+        res = subprocess.run(
+            ["python3", "-I", str(st.AGENT), "inspect", "--root=/nonexistent", "--category=media"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
         self.assertEqual(res.returncode, 1)
         self.assertIn("never run as root", res.stdout)
 
@@ -134,6 +159,7 @@ class MagnetMetadata(Base):
             self.dirs.append(dest)
             write(dest)
             return ok(cmd)
+
         self.run.side_effect = aria2
         src = self.tmp / "src.magnet"
         src.write_text(self.MAGNET)
@@ -197,7 +223,7 @@ class Download(Base):
         with mock.patch.object(st.subprocess, "Popen", return_value=proc or FakeAria2(rc)) as popen:
             st.download(d, meta, cfg or dict(st.DEFAULTS), background=True)
         self.argv = popen.call_args.args[0]
-        self.unit = next(a for a in self.argv if a.startswith("--unit="))[len("--unit="):]
+        self.unit = next(a for a in self.argv if a.startswith("--unit="))[len("--unit=") :]
         return [c for c in self.commands() if c[0] == "chown"]
 
     def test_finished_files_are_locked_before_the_scan(self):
@@ -225,8 +251,18 @@ class Download(Base):
                 cmds = self.commands()
                 stop = cmds.index(["systemctl", "stop", self.unit])
                 if rc == 0:
-                    self.assertLess(stop, cmds.index(["chown", "-R", "--no-dereference", "root:root",
-                                                      str(self.quarantine / "abcdef0123" / "files")]))
+                    self.assertLess(
+                        stop,
+                        cmds.index(
+                            [
+                                "chown",
+                                "-R",
+                                "--no-dereference",
+                                "root:root",
+                                str(self.quarantine / "abcdef0123" / "files"),
+                            ]
+                        ),
+                    )
 
     def test_pause_signals_the_unit_not_a_pid(self):
         proc = StillRunning()
@@ -235,23 +271,29 @@ class Download(Base):
             if cmd[:2] == ["systemctl", "kill"]:
                 proc.stopped = True
             return ok(cmd)
+
         self.run.side_effect = run
-        with mock.patch.object(st, "vpn_healthy", return_value=None), \
-                mock.patch.object(st.os, "killpg") as killpg, mock.patch.object(st, "save_meta"):
+        with (
+            mock.patch.object(st, "vpn_healthy", return_value=None),
+            mock.patch.object(st.os, "killpg") as killpg,
+            mock.patch.object(st, "save_meta"),
+        ):
             self.download(None, proc=proc, cfg=dict(st.DEFAULTS, USE_VPN="yes"))
         cmds = self.commands()
         self.assertIn(["systemctl", "kill", "--signal=SIGTERM", self.unit], cmds)
-        self.assertLess(cmds.index(["systemctl", "kill", "--signal=SIGTERM", self.unit]),
-                        cmds.index(["systemctl", "stop", self.unit]))
+        self.assertLess(
+            cmds.index(["systemctl", "kill", "--signal=SIGTERM", self.unit]),
+            cmds.index(["systemctl", "stop", self.unit]),
+        )
         killpg.assert_not_called()
 
 
 def unit_props(argv: list) -> list:
-    return [argv[i + 1] for i, a in enumerate(argv[:argv.index("--")]) if a == "-p"]
+    return [argv[i + 1] for i, a in enumerate(argv[: argv.index("--")]) if a == "-p"]
 
 
 def writable(argv: list) -> set:
-    paths = [p[len("ReadWritePaths="):].split() for p in unit_props(argv) if p.startswith("ReadWritePaths=")]
+    paths = [p[len("ReadWritePaths=") :].split() for p in unit_props(argv) if p.startswith("ReadWritePaths=")]
     return {Path(x) for group in paths for x in group}
 
 
@@ -261,23 +303,31 @@ class StepSandbox(Base):
     def steps(self):
         """The systemd-run argv of a download, both 7z calls and ClamAV, for one item."""
         from test_scan import Fake7z, Usage  # the scan tests' fakes
+
         d = self.quarantine / "abcdef0123"
         (d / "files").mkdir(parents=True)
         (d / "files" / "a.zip").write_bytes(b"archive")
         with mock.patch.object(st.subprocess, "Popen", return_value=FakeAria2(0)) as popen:
-            st.download(d, {"id": "abcdef0123", "total": 10, "status": "prechecked"}, dict(st.DEFAULTS), background=True)
+            st.download(
+                d, {"id": "abcdef0123", "total": 10, "status": "prechecked"}, dict(st.DEFAULTS), background=True
+            )
         aria2 = popen.call_args.args[0]
         fake = Fake7z({"a.zip": {"files": {"x.txt": b"x"}}})
-        with mock.patch.object(st, "run", side_effect=fake), \
-                mock.patch.object(st.shutil, "which", return_value="/usr/bin/7z"), \
-                mock.patch.object(st.shutil, "disk_usage", return_value=Usage(0, 0, 10**12)):
+        with (
+            mock.patch.object(st, "run", side_effect=fake),
+            mock.patch.object(st.shutil, "which", return_value="/usr/bin/7z"),
+            mock.patch.object(st.shutil, "disk_usage", return_value=Usage(0, 0, 10**12)),
+        ):
             st.extract_archives(d, [("a.zip", 100)], d / "files", {"MAX_EXTRACT_GB": 20}, "media")
         listing, unpack = [c for c in fake.commands if "/usr/bin/7z" in c]
         db = self.tmp / "clamav"
         db.mkdir()
         (db / "daily.cld").write_text("x")
-        with mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
-                mock.patch.object(st, "CLAMAV_DB", db), mock.patch.object(st, "SCAN_LOCK", self.tmp / "lock"):
+        with (
+            mock.patch.object(st, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+            mock.patch.object(st, "CLAMAV_DB", db),
+            mock.patch.object(st, "SCAN_LOCK", self.tmp / "lock"),
+        ):
             st.clamav_scan(d)
         clam = next(c.args[0] for c in run.call_args_list if "clamscan" in c.args[0])
         return d, {"aria2": aria2, "7z-list": listing, "7z-unpack": unpack, "clamscan": clam}
@@ -313,6 +363,7 @@ class StepSandbox(Base):
             self.assertTrue(set(st.STEP_SANDBOX) <= set(unit_props(cmd)))
             (dest / "x.torrent").write_bytes(b"d4:infodee")
             return ok(cmd)
+
         self.run.side_effect = aria2
         src = self.tmp / "src.magnet"
         src.write_text("magnet:?xt=urn:btih:" + "a" * 40)
@@ -341,7 +392,7 @@ class SecureLayout(Base):
     def test_takes_everything_back_for_root(self):
         done = self.item("abcdef0001", "scanned")
         busy = self.item("abcdef0002", "downloading")
-        (busy / "aria2.log").symlink_to(self.victim)   # planted for root to write through
+        (busy / "aria2.log").symlink_to(self.victim)  # planted for root to write through
         (busy / "meta.json.tmp").symlink_to(self.victim)
         (self.quarantine / "abcdef0003").symlink_to(self.outside)
         (self.quarantine / ".last").write_text("abcdef0001")

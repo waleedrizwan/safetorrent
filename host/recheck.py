@@ -1,6 +1,6 @@
-"""The Mac's own check of a copy from the VM, before it's put in place.
+r"""The Mac's own check of a copy from the VM, before it's put in place.
 
-    sandbox-exec -f receive.sb -D STAGE=<stage> \\
+    sandbox-exec -f receive.sb -D STAGE=<stage> \
         /usr/bin/python3 -I recheck.py <stage> <torrent name>
 
 The VM's verdict is only as trustworthy as the VM: if something in a download took
@@ -17,6 +17,7 @@ Prints what it found and exits 1 if anything should stop the release (the caller
 override with --force), 0 otherwise. Nothing here opens or runs the files' code.
 Runs on macOS's own Python 3.9.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -24,65 +25,91 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 st_spec = importlib.util.spec_from_file_location(
-    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py")
-assert st_spec and st_spec.loader
+    "st_guest", Path(__file__).resolve().parent.parent / "vm" / "st-guest.py"
+)
+if not (st_spec and st_spec.loader):
+    raise ImportError("cannot load vm/st-guest.py")
 st = importlib.util.module_from_spec(st_spec)
 st_spec.loader.exec_module(st)
 
 MACHO = tuple(m for m, desc in st.EXEC_MAGIC if "macOS" in desc)
 APP_BUNDLES = ("app",)
 INSTALLERS = ("pkg", "mpkg")
-TRUSTED_AUTHORITIES = ("Developer ID Application:", "Apple Mac OS Application Signing", "Software Signing",
-                       "macOS Software Signing")
+TRUSTED_AUTHORITIES = (
+    "Developer ID Application:",
+    "Apple Mac OS Application Signing",
+    "Software Signing",
+    "macOS Software Signing",
+)
 MAX_CODE_ITEMS = 500
 TIMEOUT = 120
 
 
 def tool(*cmd: str) -> tuple[int, str]:
+    """Run a macOS tool and return its exit status and combined output."""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=TIMEOUT,
-                             stdin=subprocess.DEVNULL)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=TIMEOUT,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as e:
         return 99, str(e)
     return res.returncode, res.stdout + res.stderr
 
 
 def field(output: str, name: str) -> str:
+    """Return the value of a `name=value` line in a tool's output, or ""."""
     return next((ln.split("=", 1)[1].strip() for ln in output.splitlines() if ln.startswith(name + "=")), "")
 
 
 def gatekeeper(path: str, kind: str) -> tuple[bool, str]:
     """(vouched for, explanation) for an app bundle or an installer package."""
-    rc, out = tool("/usr/sbin/spctl", "--assess", "--type", "install" if kind in INSTALLERS else "execute",
-                   "-vv", path)
+    rc, out = tool("/usr/sbin/spctl", "--assess", "--type", "install" if kind in INSTALLERS else "execute", "-vv", path)
     if rc == 0 and "override=" not in out:
         return True, f"signed and notarized: {field(out, 'origin') or field(out, 'source') or 'accepted'}"
     if kind not in INSTALLERS:
-        crc, cout = tool("/usr/bin/codesign", "--verify", "--deep", "--strict", path)
-        if crc != 0:
-            why = first_message(cout, path) or "no valid signature"
-            if "not signed at all" in why:
-                return False, "unsigned app: nobody vouches for it, and Gatekeeper will block it"
-            return False, (f"its signature is broken ({why}): it was changed after the developer "
-                           "signed it, which is what cracked apps look like")
-        signed, detail = trusted_signature(path)
-        if "override=" in out:  # Gatekeeper is turned off on this Mac: judge by the signature alone
-            return signed, detail
-        if not signed:
-            return False, detail
-        return False, f"{detail}, but Gatekeeper rejects it ({field(out, 'source') or 'not notarized'})"
-    return False, f"Gatekeeper rejects this installer ({field(out, 'source') or first_message(out, path) or 'no details'})"
+        return app_verdict(path, out)
+    return (
+        False,
+        f"Gatekeeper rejects this installer ({field(out, 'source') or first_message(out, path) or 'no details'})",
+    )
+
+
+def app_verdict(path: str, spctl_out: str) -> tuple[bool, str]:
+    """(vouched for, explanation) for an app that Gatekeeper didn't plainly accept."""
+    crc, cout = tool("/usr/bin/codesign", "--verify", "--deep", "--strict", path)
+    if crc != 0:
+        why = first_message(cout, path) or "no valid signature"
+        if "not signed at all" in why:
+            return False, "unsigned app: nobody vouches for it, and Gatekeeper will block it"
+        return False, (
+            f"its signature is broken ({why}): it was changed after the developer "
+            "signed it, which is what cracked apps look like"
+        )
+    signed, detail = trusted_signature(path)
+    if "override=" in spctl_out:  # Gatekeeper is turned off on this Mac: judge by the signature alone
+        return signed, detail
+    if not signed:
+        return False, detail
+    return False, f"{detail}, but Gatekeeper rejects it ({field(spctl_out, 'source') or 'not notarized'})"
 
 
 def first_message(output: str, path: str) -> str:
     """codesign/spctl print "<path>: <message>" first; just the message."""
     lines = output.strip().splitlines()
-    return lines[0][len(path) + 2:] if lines and lines[0].startswith(path + ": ") else (lines[0] if lines else "")
+    return lines[0][len(path) + 2 :] if lines and lines[0].startswith(path + ": ") else (lines[0] if lines else "")
 
 
 def trusted_signature(path: str) -> tuple[bool, str]:
+    """Return whether a program's code signature checks out, and why not."""
     rc, _ = tool("/usr/bin/codesign", "--verify", "--strict", path)
     if rc != 0:
         return False, "unsigned program (or its signature is broken): nobody vouches for it"
@@ -97,7 +124,8 @@ def trusted_signature(path: str) -> tuple[bool, str]:
 
 def code_items(stage: Path) -> list[tuple[str, str]]:
     """(path relative to the stage, kind) for each app, installer, disk image and loose
-    Mac program. Apps and bundled installers are checked whole, not file by file."""
+    Mac program. Apps and bundled installers are checked whole, not file by file.
+    """
     items: list[tuple[str, str]] = []
     for dirpath, dirs, names in os.walk(stage):
         rel_dir = Path(dirpath).relative_to(stage)
@@ -121,15 +149,16 @@ def code_items(stage: Path) -> list[tuple[str, str]]:
     return sorted(items)
 
 
-def recheck(stage: Path, name: str) -> list[dict]:
+def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
+    """Return the Mac's own findings for a staged copy, from names, contents and signatures."""
     files = st.walk_files(stage)
     category = st.detect_category(files, name)
-    findings = st.check_names(files, category, name, inner=True)
+    findings: list[dict[str, Any]] = st.check_names(files, category, name, inner=True)
     for rel, _size in files:
         findings += st.sniff(rel, st.read_head(stage / rel), category)
     items = code_items(stage)
     if len(items) > MAX_CODE_ITEMS:
-        return findings + [st.finding(st.DANGER, "", f"{len(items)} programs: too many to check signatures for")]
+        return [*findings, st.finding(st.DANGER, "", f"{len(items)} programs: too many to check signatures for")]
     for rel, kind in items:
         path = str(stage / rel)
         if kind == "dmg":
@@ -137,19 +166,27 @@ def recheck(stage: Path, name: str) -> list[dict]:
             # quarantine flag makes Gatekeeper check the apps inside when they're opened.
             rc, _ = tool("/usr/bin/codesign", "--verify", "--strict", path)
             signer = field(tool("/usr/bin/codesign", "-dv", "--verbose=2", path)[1], "Authority") if rc == 0 else ""
-            findings.append(st.finding(st.INFO, rel, f"disk image {'signed by ' + signer if signer else 'is unsigned'}; "
-                                                     "Gatekeeper checks the apps inside when you open them"))
+            findings.append(
+                st.finding(
+                    st.INFO,
+                    rel,
+                    f"disk image {'signed by ' + signer if signer else 'is unsigned'}; "
+                    "Gatekeeper checks the apps inside when you open them",
+                )
+            )
             continue
         ok, why = gatekeeper(path, kind) if kind != "program" else trusted_signature(path)
         findings.append(st.finding(st.INFO if ok else st.WARN, rel, why, **({} if ok else {"unvouched": True})))
     return findings
 
 
-def blocking(findings: list[dict]) -> list[dict]:
+def blocking(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the findings that stop a release."""
     return [f for f in findings if f["level"] >= st.DANGER or (f.get("unvouched") and f["level"] >= st.WARN)]
 
 
 def main() -> int:
+    """Command-line entry point; prints the findings as JSON, exit status 1 if any block."""
     if len(sys.argv) != 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2
