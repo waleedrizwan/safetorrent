@@ -857,6 +857,21 @@ def strip_wg_dns(text: str) -> str:
     return "".join(ln for ln in text.splitlines(keepends=True) if not re.match(r"(?i)^\s*DNS\s*=", ln))
 
 
+def strip_wg_ipv6(text: str) -> str:
+    """Drop IPv6 entries from Address and AllowedIPs. IPv6 is off in the guest, so
+    wg-quick would fail adding them and the VPN would never come up."""
+    out = []
+    for ln in text.splitlines(keepends=True):
+        m = re.match(r"(?i)^(\s*(?:Address|AllowedIPs)\s*=\s*)(.*?)(\r?\n?)$", ln)
+        if m:
+            kept = [v.strip() for v in m.group(2).split(",") if v.strip() and ":" not in v]
+            if not kept:
+                continue
+            ln = m.group(1) + ", ".join(kept) + m.group(3)
+        out.append(ln)
+    return "".join(out)
+
+
 def sync_inbox() -> None:
     """Move config/VPN files the host just copied in to root-only locations."""
     box = inbox()
@@ -865,7 +880,8 @@ def sync_inbox() -> None:
     if new_wg.exists():
         # DNS is the agent's job (see use_resolver): wg-quick must not point the
         # system at the provider's resolver, which ST_DNS wouldn't let through.
-        new_wg.write_text(strip_wg_dns(new_wg.read_text(errors="replace")))
+        # IPv6 is off in the guest, so its addresses would stop wg-quick.
+        new_wg.write_text(strip_wg_ipv6(strip_wg_dns(new_wg.read_text(errors="replace"))))
     if (box / "no-vpn-config").exists():
         vpn_down()  # needs the old config, so tear down before deleting it
         wg_conf.unlink(missing_ok=True)

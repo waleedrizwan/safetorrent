@@ -218,6 +218,21 @@ class Aria2Network(unittest.TestCase):
         self.assertNotIn("1.2.3.4\n[", out)
         self.assertIn("Endpoint = 1.2.3.4:51820", out)
 
+    def test_wg_ipv6_addresses_are_dropped(self):
+        # IPv6 is off in the guest, so wg-quick fails on `ip -6 address add` (Proton's
+        # files list an IPv6 Address and ::/0 in AllowedIPs).
+        conf = ("[Interface]\nPrivateKey = x\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\n"
+                "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 1.2.3.4:51820\n")
+        out = st.strip_wg_ipv6(conf)
+        self.assertIn("Address = 10.2.0.2/32\n", out)
+        self.assertIn("AllowedIPs = 0.0.0.0/0\n", out)
+        self.assertNotIn("::", out)
+        self.assertIn("Endpoint = 1.2.3.4:51820", out)
+
+    def test_wg_ipv6_only_lines_go_entirely(self):
+        out = st.strip_wg_ipv6("[Interface]\nAddress = 10.2.0.2/32\naddress=fd00::2/128\n")
+        self.assertEqual(out, "[Interface]\nAddress = 10.2.0.2/32\n")
+
     def test_endpoint_must_be_an_ip(self):
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "wg0.conf"
