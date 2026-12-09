@@ -1,0 +1,94 @@
+# Code-quality tooling only. SafeTorrent has no third-party runtime dependencies:
+# the app server runs on macOS's /usr/bin/python3 (3.9) and the VM agent on Ubuntu's 3.12.
+# Dev tools are pinned in requirements-dev.txt.
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+extend-include = ["vm/st-guest.py"]
+
+[tool.ruff.format]
+# Black-compatible formatter (replaces black).
+docstring-code-format = true
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle (flake8)
+    "F",        # pyflakes (flake8)
+    "I",        # isort
+    "B",        # flake8-bugbear
+    "C90",      # mccabe complexity
+    "D",        # pydocstyle (docstrings)
+    "ANN",      # annotations on every function
+    "UP",       # pyupgrade, aware of the py39 floor
+    "N",        # pep8-naming
+    "S",        # bandit security checks
+    "A",        # shadowing builtins
+    "C4",       # comprehensions
+    "SIM",      # simplifications
+    "RET",      # return-statement hygiene
+    "PIE",
+    "PGH",      # no blanket noqa / type: ignore
+    "PL",       # pylint rules (PLC, PLE, PLR, PLW)
+    "RUF",
+    "BLE",      # blind except
+    "T10",      # debugger left in
+]
+ignore = [
+    "B905",     # zip(strict=) needs 3.10; the app server runs on 3.9
+    "PLR2004",  # magic-value comparison: exit codes, sizes and HTTP codes read better inline
+    "S603",     # subprocess without shell: we never use shell=True; this rule flags every call
+    "S607",     # partial executable path: tools are found on PATH on purpose (brew/apt locations differ)
+    "PLC0415",  # imports inside functions keep optional deps (pikepdf, yara) and heavy imports lazy
+    "ANN401",   # JSON from the VM and the API is genuinely Any; mypy --strict still checks its use
+    "N818",     # exception names like Refused read better than RefusedError
+    "D205",     # a docstring's summary may wrap onto a second line
+    "SIM905",   # long word lists are clearer as "a b c".split() than as list literals
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests: no docstrings or annotations required; they deliberately use odd Unicode
+# (bidi controls, homoglyphs) and camelCase assert helpers in unittest style.
+"tests/**" = ["D", "S", "ANN", "PLR0913", "PLR0917", "N802", "N806", "A002", "PLE2502", "RUF001", "E501", "BLE001", "RUF012"]
+"e2e/**" = ["D", "S", "ANN", "PLR0913", "PLR0917", "N802", "PLW0603"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 6             # counts keyword-only parameters too
+max-positional-args = 5
+max-branches = 12
+max-returns = 6
+max-statements = 50
+
+[tool.ruff.lint.isort]
+known-first-party = ["host", "gui"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+warn_unreachable = true
+ignore_missing_imports = true   # pikepdf / yara are optional and only exist in the VM
+files = ["vm/st-guest.py", "gui/server.py", "host"]
+
+[[tool.mypy.overrides]]
+# Only installed in the VM; treat them as untyped everywhere so results don't depend on the machine.
+module = ["pikepdf", "pikepdf.*", "yara"]
+follow_imports = "skip"
+follow_untyped_imports = false
+
+[tool.pylint.main]
+# Ruff already runs pylint's convention/refactor/design rules (PLC/PLR) and the complexity
+# limits above; pylint adds its inference-based error and warning checks on top.
+py-version = "3.9"
+disable = ["C", "R", "import-error", "broad-exception-caught", "unspecified-encoding", "fixme"]
+# unspecified-encoding: Python 3.7+ coerces the C locale to UTF-8, and both macOS and
+# Ubuntu default to it. broad-exception-caught: ruff's BLE001 covers it, with reasons inline.
+
+[tool.pylint.variables]
+# Every cmd_* handler takes (args, cfg) so main() can dispatch them alike.
+ignored-argument-names = "_.*|args|cfg"

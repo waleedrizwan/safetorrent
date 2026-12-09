@@ -1,5 +1,6 @@
 """The Mac's own check of a copy from the VM (host/recheck.py), with macOS's real
 code-signing tools where the test needs them."""
+
 import importlib.util
 import shutil
 import subprocess
@@ -63,8 +64,10 @@ class CodeItems(Base):
         self.put("T/bin/tool", b"\xcf\xfa\xed\xfe")
         self.put("T/lib/Thing.class", b"\xca\xfe\xba\xbe")
         self.put("T/readme.txt", b"hi")
-        self.assertEqual(rc.code_items(self.stage), [("T/A.app", "app"), ("T/Disk.dmg", "dmg"),
-                                                      ("T/Inst.pkg", "pkg"), ("T/bin/tool", "program")])
+        self.assertEqual(
+            rc.code_items(self.stage),
+            [("T/A.app", "app"), ("T/Disk.dmg", "dmg"), ("T/Inst.pkg", "pkg"), ("T/bin/tool", "program")],
+        )
 
     def test_disk_images_are_never_held(self):
         self.put("T/Disk.dmg", b"not really a disk image")
@@ -74,7 +77,9 @@ class CodeItems(Base):
         self.assertIn("Gatekeeper checks the apps inside", " ".join(f["msg"] for f in found))
 
     def test_gatekeeper_accepted_app_is_vouched(self):
-        answers = {"spctl": (0, "x.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: A (T)\n")}
+        answers = {
+            "spctl": (0, "x.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: A (T)\n")
+        }
         with mock.patch.object(rc, "tool", side_effect=lambda *cmd: answers[Path(cmd[0]).name]):
             ok, why = rc.gatekeeper("/s/x.app", "app")
         self.assertTrue(ok)
@@ -87,6 +92,7 @@ class CodeItems(Base):
             if "-dv" in cmd:
                 return 0, "Signature=adhoc\n"
             return 0, ""
+
         with mock.patch.object(rc, "tool", side_effect=tool):
             ok, why = rc.gatekeeper("/s/x.app", "app")
         self.assertFalse(ok)
@@ -99,15 +105,18 @@ class RealSignatures(Base):
         app = self.stage / "T" / "A.app"
         # A copy of /bin/ls would carry Apple's signature along; a script carries none.
         self.put("T/A.app/Contents/MacOS/A", b"#!/bin/sh\necho hi\n").chmod(0o755)
-        self.put("T/A.app/Contents/Info.plist", b'<?xml version="1.0"?><plist version="1.0"><dict>'
-                 b"<key>CFBundleExecutable</key><string>A</string><key>CFBundleIdentifier</key>"
-                 b"<string>test.a</string></dict></plist>")
+        self.put(
+            "T/A.app/Contents/Info.plist",
+            b'<?xml version="1.0"?><plist version="1.0"><dict>'
+            b"<key>CFBundleExecutable</key><string>A</string><key>CFBundleIdentifier</key>"
+            b"<string>test.a</string></dict></plist>",
+        )
         if sign:
             subprocess.run(["codesign", "-f", "-s", "-", str(app)], check=True, capture_output=True)
         return app
 
     def held(self):
-        return {p: msg for p, msg in self.blocked("T")}
+        return dict(self.blocked("T"))
 
     def test_unsigned_app_is_held(self):
         self.app(sign=False)
@@ -137,9 +146,24 @@ class RealSignatures(Base):
         self.app(sign=False)
         self.put("T/ls", Path("/bin/ls").read_bytes())
         stage = str(self.stage.resolve())
-        res = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(ROOT / "host" / "receive.sb"), "-D", f"STAGE={stage}",
-                              "/usr/bin/python3", "-I", str(ROOT / "host" / "recheck.py"), stage, "T"],
-                             capture_output=True, text=True, timeout=120)
+        res = subprocess.run(
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                str(ROOT / "host" / "receive.sb"),
+                "-D",
+                f"STAGE={stage}",
+                "/usr/bin/python3",
+                "-I",
+                str(ROOT / "host" / "recheck.py"),
+                stage,
+                "T",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
         self.assertEqual(res.returncode, 1, res.stderr)
         self.assertIn("✖ T/A.app: unsigned app", res.stderr)
         self.assertIn("· T/ls: signed by", res.stderr)

@@ -1,6 +1,6 @@
-"""Unpack the tar stream the VM sends into an empty staging folder on the Mac.
+r"""Unpack the tar stream the VM sends into an empty staging folder on the Mac.
 
-    guest send <id> | sandbox-exec -f receive.sb -D STAGE=<stage> \\
+    guest send <id> | sandbox-exec -f receive.sb -D STAGE=<stage> \
         /usr/bin/python3 -I receive.py <stage> <manifest.json>
 
 The VM is untrusted, so the stream is too. Only regular files and folders are
@@ -14,20 +14,24 @@ Exits 0 when everything was received; otherwise prints why and exits 1, leaving 
 caller to delete the stage. Runs on macOS's own Python 3.9: tarfile's extraction
 filters don't exist there, so each member is checked by hand.
 """
+
+import contextlib
 import json
 import os
 import sys
 import tarfile
+from typing import IO, Any
 
 CONTROL = {chr(c) for c in range(32)} | {"\x7f"}
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class Refused(Exception):
-    pass
+    """The stream broke a rule, so nothing from it is kept."""
 
 
 def scanned_total(path: str) -> int:
+    """Return the total size the VM scanned, from its sizes file; the copy can't exceed it."""
     try:
         with open(path, "rb") as fh:
             data = json.loads(fh.read().decode())
@@ -36,7 +40,8 @@ def scanned_total(path: str) -> int:
         raise Refused(f"the record of what was scanned can't be read ({e})") from None
 
 
-def parts_of(name: str) -> list:
+def parts_of(name: str) -> list[str]:
+    """Split a tar member name into safe path parts, refusing anything that could escape."""
     if not isinstance(name, str) or name.startswith("/"):
         raise Refused(f"absolute path: {name!r}")
     if any(c in CONTROL for c in name):
@@ -47,15 +52,13 @@ def parts_of(name: str) -> list:
     return parts
 
 
-def open_dir(stage_fd: int, parts: list) -> int:
+def open_dir(stage_fd: int, parts: list[Any]) -> int:
     """The folder at parts under the stage, created if needed; never through a symlink."""
     fd = os.dup(stage_fd)
     try:
         for p in parts:
-            try:
+            with contextlib.suppress(FileExistsError):
                 os.mkdir(p, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
             nxt = os.open(p, DIR_FLAGS, dir_fd=fd)  # fails on a symlink or a file
             os.close(fd)
             fd = nxt
@@ -65,7 +68,9 @@ def open_dir(stage_fd: int, parts: list) -> int:
         raise
 
 
-def write_file(stage_fd: int, parts: list, src, size: int, mode: int, mtime: float) -> None:
+def write_file(stage_fd: int, parts: list[str], src: IO[bytes], member: tarfile.TarInfo) -> None:
+    """Write one regular file from the stream, never following a link or overwriting."""
+    size, mode, mtime = member.size, member.mode, member.mtime
     parent = open_dir(stage_fd, parts[:-1])
     try:
         fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
@@ -86,7 +91,8 @@ def write_file(stage_fd: int, parts: list, src, size: int, mode: int, mtime: flo
             os.utime(out.fileno(), (mtime, mtime))
 
 
-def receive(stage: str, limit: int, stream) -> None:
+def receive(stage: str, limit: int, stream: IO[bytes]) -> None:
+    """Unpack the tar stream into the empty staging folder, enforcing the size limit."""
     stage_fd = os.open(stage, DIR_FLAGS)
     try:
         if os.listdir(stage_fd):
@@ -107,7 +113,7 @@ def receive(stage: str, limit: int, stream) -> None:
                 src = tar.extractfile(m)
                 if src is None:
                     raise Refused(f"unreadable member: {m.name!r}")
-                write_file(stage_fd, parts, src, m.size, m.mode, m.mtime)
+                write_file(stage_fd, parts, src, m)
     except (tarfile.TarError, OSError, UnicodeError) as e:
         raise Refused(f"the copy from the VM is damaged or unsafe ({e})") from None
     finally:
@@ -115,6 +121,7 @@ def receive(stage: str, limit: int, stream) -> None:
 
 
 def main() -> int:
+    """Command-line entry point; exit status 1 means the copy was refused."""
     if len(sys.argv) != 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2

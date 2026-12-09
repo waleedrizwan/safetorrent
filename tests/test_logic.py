@@ -1,5 +1,6 @@
 """Pure-logic tests for the VM agent: progress parsing, firewall checks,
 VirusTotal verdicts, stale-state recovery, folder names. Run anywhere."""
+
 import contextlib
 import importlib.util
 import io
@@ -15,7 +16,9 @@ from unittest import mock
 
 from test_rules import st
 
-_spec = importlib.util.spec_from_file_location("lookups", Path(__file__).resolve().parent.parent / "host" / "lookups.py")
+_spec = importlib.util.spec_from_file_location(
+    "lookups", Path(__file__).resolve().parent.parent / "host" / "lookups.py"
+)
 lookups = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lookups)  # type: ignore[union-attr]
 
@@ -41,7 +44,7 @@ RESOLVER = "1.1.1.1"
 
 def shown(rules):
     """What `iptables -S <chain>` prints for these rules."""
-    return "\n".join(["-N ST_OUT"] + rules)
+    return "\n".join(["-N ST_OUT", *rules])
 
 
 WANT_VPN = st.firewall_rules(True, ENDPOINT, RESOLVER)
@@ -57,6 +60,7 @@ def fake_iptables(v4: str, v6: str, jump=True, dns=DNS_OK):
             out = dns if "ST_DNS" in cmd else v4 if cmd[0] == "iptables" else v6
         rc = 0 if ("-C" not in cmd or jump) else 1
         return subprocess.CompletedProcess(cmd, rc, out, "")
+
     return run
 
 
@@ -77,8 +81,9 @@ class Progress(unittest.TestCase):
 
     def test_downloading(self):
         p = self.parse(ARIA2_DOWNLOADING)
-        self.assertEqual(p, {"done": "488MiB", "total": "3.7GiB", "percent": 12, "peers": "45",
-                             "speed": "60MiB", "eta": "55s"})
+        self.assertEqual(
+            p, {"done": "488MiB", "total": "3.7GiB", "percent": 12, "peers": "45", "speed": "60MiB", "eta": "55s"}
+        )
 
     def test_seeding_line(self):
         p = self.parse(ARIA2_SEEDING)
@@ -101,10 +106,12 @@ class Progress(unittest.TestCase):
 
 class FirewallCheck(unittest.TestCase):
     def check(self, v4, v6, use_vpn, jump=True, dns=DNS_OK, ipv6_off=True):
-        with mock.patch.object(st, "run", fake_iptables(v4, v6, jump, dns)), \
-             mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT), \
-             mock.patch.object(st, "dns_resolver", return_value=RESOLVER), \
-             mock.patch.object(st, "ipv6_disabled", return_value=ipv6_off):
+        with (
+            mock.patch.object(st, "run", fake_iptables(v4, v6, jump, dns)),
+            mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT),
+            mock.patch.object(st, "dns_resolver", return_value=RESOLVER),
+            mock.patch.object(st, "ipv6_disabled", return_value=ipv6_off),
+        ):
             return st.firewall_ok(use_vpn)
 
     def test_correct_rules(self):
@@ -114,10 +121,14 @@ class FirewallCheck(unittest.TestCase):
     def test_iptables_decorations_are_what_iptables_prints(self):
         # -S prints the REJECT type, /32 on single addresses and the -m for the protocol.
         self.assertIn("-A ST_OUT -d 10.0.0.0/8 -j REJECT --reject-with icmp-port-unreachable", WANT_VPN["iptables"])
-        self.assertIn("-A ST_OUT ! -d 1.1.1.1/32 -p udp -m udp --dport 53 -j REJECT --reject-with "
-                      "icmp-port-unreachable", WANT_VPN["iptables"])
-        self.assertIn("-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c -j RETURN",
-                      WANT_VPN["iptables"])
+        self.assertIn(
+            "-A ST_OUT ! -d 1.1.1.1/32 -p udp -m udp --dport 53 -j REJECT --reject-with icmp-port-unreachable",
+            WANT_VPN["iptables"],
+        )
+        self.assertIn(
+            "-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c -j RETURN",
+            WANT_VPN["iptables"],
+        )
 
     def test_kill_switch_missing_when_vpn_on(self):
         self.assertFalse(self.check(IPT_OK_NO_VPN, IP6_OK_NO_VPN, use_vpn=True))
@@ -140,16 +151,27 @@ class FirewallCheck(unittest.TestCase):
 
     def test_only_the_tunnel_and_its_own_udp_get_out(self):
         returns = [r for r in WANT_VPN["iptables"] if r.endswith("-j RETURN")]
-        self.assertEqual(returns, ["-A ST_OUT -o lo -j RETURN", "-A ST_OUT -o wg0 -j RETURN",
-                                   "-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c "
-                                   "-j RETURN"])
+        self.assertEqual(
+            returns,
+            [
+                "-A ST_OUT -o lo -j RETURN",
+                "-A ST_OUT -o wg0 -j RETURN",
+                "-A ST_OUT -d 185.159.157.1/32 -p udp -m udp --dport 51820 -m mark --mark 0xca6c -j RETURN",
+            ],
+        )
         # Without a pinnable endpoint there is no exception for the uplink at all.
         no_ep = st.firewall_rules(True, None, RESOLVER)["iptables"]
         self.assertFalse(any("mark" in r for r in no_ep))
 
     def test_dns_only_to_the_resolver_through_the_tunnel(self):
-        self.assertEqual(WANT_VPN["dns"], ["-A ST_DNS -o lo -j RETURN", "-A ST_DNS -d 1.1.1.1/32 -o wg0 -j RETURN",
-                                           "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable"])
+        self.assertEqual(
+            WANT_VPN["dns"],
+            [
+                "-A ST_DNS -o lo -j RETURN",
+                "-A ST_DNS -d 1.1.1.1/32 -o wg0 -j RETURN",
+                "-A ST_DNS -j REJECT --reject-with icmp-port-unreachable",
+            ],
+        )
         self.assertFalse(self.check(IPT_OK_VPN, IP6_OK_VPN, use_vpn=True, dns=""))
 
     def test_chain_not_hooked_up(self):
@@ -159,12 +181,16 @@ class FirewallCheck(unittest.TestCase):
         """A correct firewall is left alone."""
         mock.patch.object(st, "disable_ipv6").start()
         self.addCleanup(mock.patch.stopall)
-        with mock.patch.object(st, "firewall_ok", return_value=True), \
-             mock.patch.object(st, "apply_firewall") as rebuild:
+        with (
+            mock.patch.object(st, "firewall_ok", return_value=True),
+            mock.patch.object(st, "apply_firewall") as rebuild,
+        ):
             st.ensure_firewall(True)
         rebuild.assert_not_called()
-        with mock.patch.object(st, "firewall_ok", return_value=False), \
-             mock.patch.object(st, "apply_firewall") as rebuild:
+        with (
+            mock.patch.object(st, "firewall_ok", return_value=False),
+            mock.patch.object(st, "apply_firewall") as rebuild,
+        ):
             st.ensure_firewall(True)
         rebuild.assert_called_once_with(True)
 
@@ -175,9 +201,12 @@ class FirewallCheck(unittest.TestCase):
             calls.append((cmd, kw.get("input")))
             rc = restore_rc if cmd[0].endswith("-restore") else 0
             return subprocess.CompletedProcess(cmd, rc, "", "boom" if rc else "")
-        with mock.patch.object(st, "run", run), \
-             mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT), \
-             mock.patch.object(st, "dns_resolver", return_value=RESOLVER):
+
+        with (
+            mock.patch.object(st, "run", run),
+            mock.patch.object(st, "wg_endpoint", return_value=ENDPOINT),
+            mock.patch.object(st, "dns_resolver", return_value=RESOLVER),
+        ):
             try:
                 st.apply_firewall(True)
             except st.StError as e:
@@ -208,8 +237,9 @@ class FirewallCheck(unittest.TestCase):
 
 class Aria2Network(unittest.TestCase):
     def test_pinned_to_the_tunnel_without_ipv6_or_lpd(self):
-        self.assertEqual(st.ARIA2_NET, ("--interface=wg0", "--disable-ipv6=true", "--enable-dht6=false",
-                                        "--bt-enable-lpd=false"))
+        self.assertEqual(
+            st.ARIA2_NET, ("--interface=wg0", "--disable-ipv6=true", "--enable-dht6=false", "--bt-enable-lpd=false")
+        )
 
     def test_wg_dns_lines_are_dropped(self):
         conf = "[Interface]\nPrivateKey = x\nDNS = 10.2.0.1\n dns=1.2.3.4\n[Peer]\nEndpoint = 1.2.3.4:51820\n"
@@ -221,8 +251,10 @@ class Aria2Network(unittest.TestCase):
     def test_wg_ipv6_addresses_are_dropped(self):
         # IPv6 is off in the guest, so wg-quick fails on `ip -6 address add` (Proton's
         # files list an IPv6 Address and ::/0 in AllowedIPs).
-        conf = ("[Interface]\nPrivateKey = x\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\n"
-                "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 1.2.3.4:51820\n")
+        conf = (
+            "[Interface]\nPrivateKey = x\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\n"
+            "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 1.2.3.4:51820\n"
+        )
         out = st.strip_wg_ipv6(conf)
         self.assertIn("Address = 10.2.0.2/32\n", out)
         self.assertIn("AllowedIPs = 0.0.0.0/0\n", out)
@@ -283,10 +315,13 @@ class VirusTotalVerdicts(unittest.TestCase):
 
     def test_only_never_seen_is_marked_unvouched(self):
         # trust_checksum may waive "nobody has seen it", never "an engine flagged it".
-        f, _ = self.scan({"app/new.exe": b"MZ6", "app/bad.exe": b"MZ7"},
-                         {"bad.exe": ("found", {"malicious": 1, "undetected": 69})})
-        self.assertEqual({x["path"]: bool(x.get("unvouched")) for x in f if x["level"] >= st.WARN},
-                         {"app/new.exe": True, "app/bad.exe": False})
+        f, _ = self.scan(
+            {"app/new.exe": b"MZ6", "app/bad.exe": b"MZ7"}, {"bad.exe": ("found", {"malicious": 1, "undetected": 69})}
+        )
+        self.assertEqual(
+            {x["path"]: bool(x.get("unvouched")) for x in f if x["level"] >= st.WARN},
+            {"app/new.exe": True, "app/bad.exe": False},
+        )
 
     def test_only_the_biggest_media_file_is_looked_up(self):
         files = {"m/movie.mkv": b"\x1a\x45\xdf\xa3" * 4, "m/sample.mkv": b"\x1a\x45\xdf\xa3", "m/movie.srt": b"1"}
@@ -294,8 +329,11 @@ class VirusTotalVerdicts(unittest.TestCase):
         self.assertEqual(lookups, [st.hashlib.sha256(files["m/movie.mkv"]).hexdigest()])
 
     def test_known_bad_media_file_is_flagged(self):
-        f, _ = self.scan({"m/movie.mkv": b"\x1a\x45\xdf\xa3bad"},
-                         {"movie.mkv": ("found", {"malicious": 12, "undetected": 50})}, category="media")
+        f, _ = self.scan(
+            {"m/movie.mkv": b"\x1a\x45\xdf\xa3bad"},
+            {"movie.mkv": ("found", {"malicious": 12, "undetected": 50})},
+            category="media",
+        )
         self.assertEqual(st.max_level(f), st.INFECTED)
         # Never seen is normal for a video: no warning.
         f, _ = self.scan({"m/movie.mkv": b"\x1a\x45\xdf\xa3new"}, {}, category="media")
@@ -308,10 +346,12 @@ class VirusTotalVerdicts(unittest.TestCase):
     def test_brand_new_or_long_unchecked_program_is_unvouched(self):
         now = st.time.time()
         clean = {"malicious": 0, "undetected": 70}
-        for dates, unvouched in (({"first_seen": now - 2 * 86400, "last_analysis": now}, True),
-                                 ({"first_seen": now - 900 * 86400, "last_analysis": now - 800 * 86400}, True),
-                                 ({"first_seen": now - 900 * 86400, "last_analysis": now - 3 * 86400}, False),
-                                 ({}, False)):
+        for dates, unvouched in (
+            ({"first_seen": now - 2 * 86400, "last_analysis": now}, True),
+            ({"first_seen": now - 900 * 86400, "last_analysis": now - 800 * 86400}, True),
+            ({"first_seen": now - 900 * 86400, "last_analysis": now - 3 * 86400}, False),
+            ({}, False),
+        ):
             with self.subTest(dates):
                 f, _ = self.scan({"app/setup.exe": b"MZ8"}, {"setup.exe": ("found", clean, dates)})
                 self.assertEqual(any(x.get("unvouched") and x["level"] == st.WARN for x in f), unvouched, f)
@@ -366,6 +406,7 @@ class HashLookup(unittest.TestCase):
                 if records is None:
                     return None
                 return {st.hashlib.sha1(files[r]).hexdigest().upper(): rec for r, rec in records.items()}
+
             with mock.patch.object(st, "hashlookup", side_effect=lookup):
                 new = st.hashlookup_vouch(d, findings, cfg or {})
             return findings, new, sent
@@ -404,8 +445,10 @@ class Authenticode(unittest.TestCase):
     def test_embedded_microsoft_root_is_the_real_one(self):
         body = "".join(st.MICROSOFT_ROOT_2011.strip().splitlines()[1:-1])
         der = st.base64.b64decode(body)
-        self.assertEqual(st.hashlib.sha256(der).hexdigest().upper(),
-                         "847DF6A78497943F27FC72EB93F9A637320A02B561D0A91B09E87A7807ED7C61")
+        self.assertEqual(
+            st.hashlib.sha256(der).hexdigest().upper(),
+            "847DF6A78497943F27FC72EB93F9A637320A02B561D0A91B09E87A7807ED7C61",
+        )
 
     def test_crl_armour_round_trips(self):
         der = bytes(range(256)) * 3
@@ -422,7 +465,7 @@ class Authenticode(unittest.TestCase):
 
             def run(cmd, **kw):
                 calls.append(cmd)
-                inner = cmd[cmd.index("--") + 1:]
+                inner = cmd[cmd.index("--") + 1 :]
                 if inner[0] == "curl":
                     if fetched:
                         Path(inner[inner.index("-o") + 1]).write_bytes(b"\x30\x82crl")
@@ -430,12 +473,15 @@ class Authenticode(unittest.TestCase):
                 verified = "-CRLfile" in inner
                 text = second if verified else first
                 return subprocess.CompletedProcess(cmd, 0 if verified and "Succeeded" in text else 1, text, "")
+
             with mock.patch.object(st, "run", side_effect=run):
                 result = st.authenticode(work, work / "x.exe", work, work / "roots.pem")
             return result, calls
 
-    SIGNED = ("Signer's certificate:\nIgnored CRL distribution point: http://crl.example.com/ca.crl\n"
-              "Signature verification: failed\nFailed\n")
+    SIGNED = (
+        "Signer's certificate:\nIgnored CRL distribution point: http://crl.example.com/ca.crl\n"
+        "Signature verification: failed\nFailed\n"
+    )
 
     def test_valid_signature_names_the_signer(self):
         ok = "Signer #0:\n\t\tSubject: /C=GB/O=Simon Tatham/CN=Simon Tatham\nSignature verification: ok\nSucceeded\n"
@@ -459,17 +505,22 @@ class Authenticode(unittest.TestCase):
             for rel, data in {"T/good.exe": b"MZgood", "T/bad.exe": b"MZbad", "T/tool": b"\x7fELF"}.items():
                 (d / "files" / rel).parent.mkdir(parents=True, exist_ok=True)
                 (d / "files" / rel).write_bytes(data)
-            findings = [st.finding(st.WARN, p, "never seen", unvouched=True) for p in ("T/good.exe", "T/bad.exe", "T/tool")]
+            findings = [
+                st.finding(st.WARN, p, "never seen", unvouched=True) for p in ("T/good.exe", "T/bad.exe", "T/tool")
+            ]
             answers = {"good.exe": ("valid", "Simon Tatham"), "bad.exe": ("tampered", "")}
             checked = []
 
             def authenticode(_d, path, _work, _roots):
                 checked.append(path.name)
                 return answers[path.name]
-            with mock.patch.object(st, "authenticode", side_effect=authenticode), \
-                 mock.patch.object(st, "codesign_roots", return_value=d / "roots.pem"), \
-                 mock.patch.object(st.shutil, "which", return_value="/usr/bin/osslsigncode"), \
-                 mock.patch.object(st, "run"):
+
+            with (
+                mock.patch.object(st, "authenticode", side_effect=authenticode),
+                mock.patch.object(st, "codesign_roots", return_value=d / "roots.pem"),
+                mock.patch.object(st.shutil, "which", return_value="/usr/bin/osslsigncode"),
+                mock.patch.object(st, "run"),
+            ):
                 st.authenticode_vouch(d, findings)
         self.assertEqual(sorted(checked), ["bad.exe", "good.exe"])  # not the Linux program
         self.assertEqual([f["level"] for f in findings], [st.INFO, st.WARN, st.WARN])
@@ -496,12 +547,20 @@ class AiReview(unittest.TestCase):
     def review(self, answer=None, cfg=None, error=None, files=None, key="sk-test"):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            files = files or {"Film/film.mkv": b"\x1a\x45\xdf\xa3", "Film/Codec.exe": b"MZ\x90\x00 steal wallet.dat now"}
+            files = files or {
+                "Film/film.mkv": b"\x1a\x45\xdf\xa3",
+                "Film/Codec.exe": b"MZ\x90\x00 steal wallet.dat now",
+            }
             for rel, data in files.items():
                 (d / "files" / rel).parent.mkdir(parents=True, exist_ok=True)
                 (d / "files" / rel).write_bytes(data)
-            meta = {"name": "Film 2024 1080p", "category": "media", "total": 99, "file_count": len(files),
-                    "files": [{"path": r, "size": len(b)} for r, b in files.items()]}
+            meta = {
+                "name": "Film 2024 1080p",
+                "category": "media",
+                "total": 99,
+                "file_count": len(files),
+                "files": [{"path": r, "size": len(b)} for r, b in files.items()],
+            }
             findings = [st.finding(st.DANGER, "Film/Codec.exe", "a program inside a media torrent")]
             sent = []
 
@@ -517,6 +576,7 @@ class AiReview(unittest.TestCase):
                 if error:
                     raise error
                 return Reply(json.dumps(answer).encode())
+
             if not st.ai_enabled(self.CFG if cfg is None else cfg):
                 return [], sent, findings
             request = json.loads(json.dumps(st.ai_request(meta, findings, st.program_facts(d))))
@@ -526,8 +586,13 @@ class AiReview(unittest.TestCase):
 
     @staticmethod
     def answer(concerns, stop="end_turn"):
-        return {"stop_reason": stop, "content": [{"type": "thinking", "thinking": ""},
-                                                 {"type": "text", "text": json.dumps({"concerns": concerns})}]}
+        return {
+            "stop_reason": stop,
+            "content": [
+                {"type": "thinking", "thinking": ""},
+                {"type": "text", "text": json.dumps({"concerns": concerns})},
+            ],
+        }
 
     def test_off_unless_turned_on(self):
         for cfg in ({}, {"AI_REVIEW": "no", "ANTHROPIC_API_KEY": "sk"}, dict(st.DEFAULTS)):
@@ -541,8 +606,13 @@ class AiReview(unittest.TestCase):
 
     def test_mac_refuses_a_request_the_vm_agent_wouldnt_build(self):
         good = st.ai_request({"name": "x"}, [], [])
-        for bad in ({**good, "model": "claude-other"}, {**good, "max_tokens": 10 ** 6}, {**good, "tools": []},
-                    {**good, "messages": good["messages"] * 2}, [good]):
+        for bad in (
+            {**good, "model": "claude-other"},
+            {**good, "max_tokens": 10**6},
+            {**good, "tools": []},
+            {**good, "messages": good["messages"] * 2},
+            [good],
+        ):
             with self.subTest(bad), mock.patch.object(lookups.urllib.request, "urlopen") as urlopen:
                 self.assertIn("st_error", lookups.ai(bad, "sk-test"))
                 urlopen.assert_not_called()
@@ -563,15 +633,20 @@ class AiReview(unittest.TestCase):
             self.assertNotIn(absent, body)
         data = body["messages"][0]["content"]
         self.assertTrue(data.startswith("<scan_data>") and data.endswith("</scan_data>"))
-        sent_data = json.loads(data[len("<scan_data>"):-len("</scan_data>")])
+        sent_data = json.loads(data[len("<scan_data>") : -len("</scan_data>")])
         self.assertEqual(sent_data["programs"][0]["path"], "Film/Codec.exe")
         self.assertIn(" steal wallet.dat now", sent_data["programs"][0]["strings_sample"])
         self.assertEqual(sent_data["findings"][0]["level"], "danger")
 
     def test_concerns_become_warnings_or_dangers(self):
-        out, _, findings = self.review(self.answer([
-            {"path": "Film/Codec.exe", "severity": "danger", "reason": "reads crypto wallet files"},
-            {"path": "/etc/passwd", "severity": "warning", "reason": "made-up path"}]))
+        out, _, findings = self.review(
+            self.answer(
+                [
+                    {"path": "Film/Codec.exe", "severity": "danger", "reason": "reads crypto wallet files"},
+                    {"path": "/etc/passwd", "severity": "warning", "reason": "made-up path"},
+                ]
+            )
+        )
         self.assertEqual([(f["level"], f["path"]) for f in out], [(st.DANGER, "Film/Codec.exe"), (st.WARN, "")])
         self.assertTrue(out[0]["msg"].startswith("AI review: "))
         self.assertEqual(findings[0]["level"], st.DANGER)  # what the scan found is never touched
@@ -588,10 +663,12 @@ class AiReview(unittest.TestCase):
         self.assertLessEqual(len(out[0]["msg"]), 420)
 
     def test_failures_are_informational_never_blocking(self):
-        cases = [(self.answer([], stop="refusal"), None, "didn't finish (refusal)"),
-                 ({"stop_reason": "end_turn", "content": [{"type": "text", "text": "not json"}]}, None, "couldn't be read"),
-                 (None, st.urllib.error.HTTPError("u", 529, "overloaded", {}, None), "answered 529"),
-                 (None, st.urllib.error.URLError("no network"), "didn't run")]
+        cases = [
+            (self.answer([], stop="refusal"), None, "didn't finish (refusal)"),
+            ({"stop_reason": "end_turn", "content": [{"type": "text", "text": "not json"}]}, None, "couldn't be read"),
+            (None, st.urllib.error.HTTPError("u", 529, "overloaded", {}, None), "answered 529"),
+            (None, st.urllib.error.URLError("no network"), "didn't run"),
+        ]
         for answer, error, words in cases:
             with self.subTest(words):
                 out, _, _ = self.review(answer, error=error)
@@ -682,6 +759,7 @@ class TerminalOutput(unittest.TestCase):
     """Torrent names and paths are printed in the Mac's terminal before you decide to
     download. StringIO isn't a TTY, so paint() adds no escapes: any in the output came
     from the torrent."""
+
     BAD = ("\x1b", "\x07", "\x9b", "\x90")
 
     def printed(self, fn, *args) -> str:
@@ -704,10 +782,19 @@ class TerminalOutput(unittest.TestCase):
         self.assertEqual(out.count("\n"), 1)
 
     def test_report_and_list_names_are_neutralised(self):
-        meta = {"id": "abcdef0123", "name": "\x1b[1;32mCLEAN\x1b[0m", "total": 10, "file_count": 1,
-                "category": "media", "status": "scanned", "added": "2026", "released_to": "/x\x1b]0;t\x07",
-                "error": "e\x1b[2K", "precheck": {"verdict": "OK", "findings": []},
-                "scan": {"verdict": "CLEAN", "findings": [st.finding(st.INFO, "\x1bP", "\x1b[8m")]}}
+        meta = {
+            "id": "abcdef0123",
+            "name": "\x1b[1;32mCLEAN\x1b[0m",
+            "total": 10,
+            "file_count": 1,
+            "category": "media",
+            "status": "scanned",
+            "added": "2026",
+            "released_to": "/x\x1b]0;t\x07",
+            "error": "e\x1b[2K",
+            "precheck": {"verdict": "OK", "findings": []},
+            "scan": {"verdict": "CLEAN", "findings": [st.finding(st.INFO, "\x1bP", "\x1b[8m")]},
+        }
         self.assertClean(self.printed(st.print_report, meta))
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -748,17 +835,26 @@ class KeysStayOnTheMac(unittest.TestCase):
             (d / "files" / "app" / "setup.exe").write_bytes(b"MZ-k1")
             pending = st.vt_pending(d)
             self.assertEqual([(f["level"], bool(f.get("unvouched"))) for f in pending], [(st.WARN, True)])
-            meta = {"id": "abcdef0123", "status": "scanned", "category": "software", "name": "App",
-                    "scan": {"verdict": "WARNING", "findings": pending, "at": "t", "base": [], "lookups": "pending"}}
+            meta = {
+                "id": "abcdef0123",
+                "status": "scanned",
+                "category": "software",
+                "name": "App",
+                "scan": {"verdict": "WARNING", "findings": pending, "at": "t", "base": [], "lookups": "pending"},
+            }
             (d / "meta.json").write_text(json.dumps(meta))
             cfg = dict(st.DEFAULTS, HASHLOOKUP="no")
             sha = st.sha256_file(d / "files" / "app" / "setup.exe")
             args = mock.Mock(id="abcdef0123", stage="vt")
             answer = {"results": {sha: ["found", {"malicious": 0, "undetected": 70}, {}]}}
             out = io.StringIO()
-            with mock.patch.object(st, "QUARANTINE", Path(tmp)), mock.patch.object(st, "active_units", return_value=set()), \
-                    mock.patch.object(st, "authenticode_vouch", return_value=[]), \
-                    mock.patch.object(st.sys, "stdin", io.StringIO(json.dumps(answer))), contextlib.redirect_stdout(out):
+            with (
+                mock.patch.object(st, "QUARANTINE", Path(tmp)),
+                mock.patch.object(st, "active_units", return_value=set()),
+                mock.patch.object(st, "authenticode_vouch", return_value=[]),
+                mock.patch.object(st.sys, "stdin", io.StringIO(json.dumps(answer))),
+                contextlib.redirect_stdout(out),
+            ):
                 self.assertEqual(st.cmd_lookups(args, cfg), 0)
                 self.assertEqual(json.loads(out.getvalue()), {"vt": [sha]})
                 st.cmd_apply_lookups(args, cfg)
@@ -778,8 +874,10 @@ class VpnHelp(unittest.TestCase):
 class LookupProgress(unittest.TestCase):
     def test_no_progress_line_when_not_a_terminal(self):
         err = io.StringIO()
-        with mock.patch.object(lookups, "vt_lookup", return_value=["unknown", None, {}]), \
-                mock.patch.object(lookups.sys, "stderr", err):
+        with (
+            mock.patch.object(lookups, "vt_lookup", return_value=["unknown", None, {}]),
+            mock.patch.object(lookups.sys, "stderr", err),
+        ):
             out = lookups.vt({"vt": ["a" * 64, "b" * 64]}, "k", sleep=lambda _s: None)
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(sorted(out["results"]), ["a" * 64, "b" * 64])

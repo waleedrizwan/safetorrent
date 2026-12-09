@@ -7,34 +7,47 @@ recorded when the scan finished. The copy must hold exactly those files, with th
 sizes and hashes, and nothing but regular files and folders. Exits 0 if it does;
 otherwise prints what's wrong and exits 1. Runs on macOS's own Python 3.9.
 """
+
 import hashlib
 import json
 import os
 import stat
 import sys
+from typing import Any, NoReturn
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
+    """Print the message and exit with status 1."""
     print(msg, file=sys.stderr)
     sys.exit(1)
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
+    """Load the manifest JSON (a map of relative path to SHA-256)."""
     try:
         with open(path, "rb") as fh:
             data = json.loads(fh.read().decode())
     except (OSError, ValueError) as e:
         fail(f"the record of what was scanned can't be read ({e})")
     ok = isinstance(data, dict) and all(
-        isinstance(k, str) and isinstance(v, list) and len(v) == 2 and isinstance(v[0], int)
-        and not isinstance(v[0], bool) and v[0] >= 0 and isinstance(v[1], str) and len(v[1]) == 64
-        for k, v in data.items())
+        isinstance(k, str)
+        and isinstance(v, list)
+        and len(v) == 2
+        and isinstance(v[0], int)
+        and not isinstance(v[0], bool)
+        and v[0] >= 0
+        and isinstance(v[1], str)
+        and len(v[1]) == 64
+        for k, v in data.items()
+    )
     if not ok:
         fail("the record of what was scanned is malformed")
-    return data
+    manifest: dict[str, Any] = data
+    return manifest
 
 
 def sha256(path: str) -> str:
+    """Return the SHA-256 of a regular file, refusing links and anything else."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     h = hashlib.sha256()
     with os.fdopen(fd, "rb") as fh:
@@ -46,6 +59,7 @@ def sha256(path: str) -> str:
 
 
 def main() -> None:
+    """Check every file under the root against the manifest, both ways."""
     if len(sys.argv) != 3:
         fail(__doc__.strip())
     root, manifest = sys.argv[1], load(sys.argv[2])
@@ -61,9 +75,13 @@ def main() -> None:
     extra = sorted(set(found) - set(manifest))
     missing = sorted(set(manifest) - set(found))
     if extra or missing:
-        fail("the copy doesn't match what was scanned: "
-             + "; ".join(([f"never scanned: {', '.join(extra[:5])}"] if extra else [])
-                         + ([f"missing: {', '.join(missing[:5])}"] if missing else [])))
+        fail(
+            "the copy doesn't match what was scanned: "
+            + "; ".join(
+                ([f"never scanned: {', '.join(extra[:5])}"] if extra else [])
+                + ([f"missing: {', '.join(missing[:5])}"] if missing else [])
+            )
+        )
     for rel, (size, digest) in sorted(manifest.items()):
         p = found[rel]
         if os.lstat(p).st_size != size or sha256(p) != digest.lower():

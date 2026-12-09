@@ -1,5 +1,6 @@
 """Tests for the GUI's automatic release: only CLEAN downloads that asked for it
 are copied to the Mac, and each only once. The VM and CLI are mocked out."""
+
 import unittest
 from unittest import mock
 
@@ -23,7 +24,12 @@ class SyncThread:
 
 
 def item(status="scanned", verdict="CLEAN", auto=True, id=ID, lookups="done"):
-    return {"id": id, "status": status, "auto_release": auto, "scan": {"verdict": verdict, "lookups": lookups} if verdict else None}
+    return {
+        "id": id,
+        "status": status,
+        "auto_release": auto,
+        "scan": {"verdict": verdict, "lookups": lookups} if verdict else None,
+    }
 
 
 class AutoRelease(ServerBase):
@@ -91,8 +97,14 @@ class AutoRelease(ServerBase):
                 self.assertEqual(self.released(), [])
 
     def test_only_when_asked_and_finished(self):
-        self.tick([item(auto=False), item(status="released", id="abcdef0124"),
-                   item(status="scanning", id="abcdef0125"), item(status="downloaded", id="abcdef0126")])
+        self.tick(
+            [
+                item(auto=False),
+                item(status="released", id="abcdef0124"),
+                item(status="scanning", id="abcdef0125"),
+                item(status="downloaded", id="abcdef0126"),
+            ]
+        )
         self.assertEqual(self.released(), [])
 
     def test_failed_release_is_not_retried_in_a_loop(self):
@@ -120,15 +132,15 @@ class AutoRelease(ServerBase):
 
     def test_release_command_flags(self):
         mock.patch.stopall()  # the real release(), with the CLI mocked
-        with mock.patch.object(self.srv, "cli", return_value="") as cli, \
-                mock.patch.object(self.srv, "refresh_items"):
+        with mock.patch.object(self.srv, "cli", return_value="") as cli, mock.patch.object(self.srv, "refresh_items"):
             self.srv.release(ID, force=True, again=True)
         cli.assert_called_once_with("release", ID, "--force", "--again")
 
     def test_vpn_failure_rechecks_health(self):
         self.srv.State.items = [item(status="downloading", verdict=None)]
         self.srv.refresh_items.side_effect = lambda: setattr(
-            self.srv.State, "items", [item(status="vpn-failed", verdict=None)])
+            self.srv.State, "items", [item(status="vpn-failed", verdict=None)]
+        )
         self.tick()
         self.srv.refresh_health.assert_called()
 

@@ -1,4 +1,5 @@
 """Unit tests for the guest agent's parsing and rules (run on any machine)."""
+
 import hashlib
 import importlib.util
 import tempfile
@@ -20,9 +21,10 @@ def agent_step(cmd):
     import contextlib
     import io
     import subprocess
+
     if cmd and cmd[0] == "systemd-run":
         assert "User=torrent" in cmd, cmd  # parsing never runs as root
-        cmd = cmd[cmd.index("--") + 1:]
+        cmd = cmd[cmd.index("--") + 1 :]
     if cmd[:3] != ["/usr/bin/python3", "-I", str(st.AGENT)] or cmd[3] not in ("parse-torrent", "inspect"):
         return None
     ns = argparse.Namespace(inner=False, prefix="", name="")
@@ -60,9 +62,16 @@ class Run(unittest.TestCase):
 
 class ParseTorrent(unittest.TestCase):
     def test_multi_file_and_infohash(self):
-        info = {"name": "Show", "piece length": 16384, "pieces": b"x" * 20,
-                "files": [{"length": 5, "path": ["a.mkv"]}, {"length": 3, "path": ["sub", "b.srt"]},
-                          {"length": 9, "path": [".pad", "9"], "attr": "p"}]}
+        info = {
+            "name": "Show",
+            "piece length": 16384,
+            "pieces": b"x" * 20,
+            "files": [
+                {"length": 5, "path": ["a.mkv"]},
+                {"length": 3, "path": ["sub", "b.srt"]},
+                {"length": 9, "path": [".pad", "9"], "attr": "p"},
+            ],
+        }
         t = st.parse_torrent(bencode({"announce": "http://t", "info": info}))
         self.assertEqual(t["files"], [("Show/a.mkv", 5), ("Show/sub/b.srt", 3)])
         self.assertEqual(t["infohash"], hashlib.sha1(bencode(info)).hexdigest())
@@ -77,7 +86,7 @@ class ParseTorrent(unittest.TestCase):
                 st.parse_torrent(bad)
 
     def test_malformed_values_rejected(self):
-        for bad in (b"d4:infoie" b"e", b"d4:infoi-e" b"e", b"d4:info99:short" b"e", b"d4:infox" b"e"):
+        for bad in (b"d4:infoiee", b"d4:infoi-ee", b"d4:info99:shorte", b"d4:infoxe"):
             with self.assertRaises(ValueError, msg=bad):
                 st.parse_torrent(bad)
 
@@ -87,15 +96,25 @@ class ParseTorrent(unittest.TestCase):
             st.parse_torrent(bomb)
 
     def test_symlink_entries_skipped(self):
-        info = {"name": "Show", "piece length": 1, "pieces": b"x" * 20,
-                "files": [{"length": 5, "path": ["a.mkv"]},
-                          {"length": 0, "path": ["evil"], "attr": "l", "symlink path": ["..", "..", "etc"]}]}
+        info = {
+            "name": "Show",
+            "piece length": 1,
+            "pieces": b"x" * 20,
+            "files": [
+                {"length": 5, "path": ["a.mkv"]},
+                {"length": 0, "path": ["evil"], "attr": "l", "symlink path": ["..", "..", "etc"]},
+            ],
+        }
         self.assertEqual(st.parse_torrent(bencode({"info": info}))["files"], [("Show/a.mkv", 5)])
 
     def test_dot_dot_path_is_kept_visible(self):
         # aria2 sanitises paths itself; the pre-check must still see the raw name to judge it.
-        info = {"name": "Show", "piece length": 1, "pieces": b"x" * 20,
-                "files": [{"length": 5, "path": ["..", "x.mkv"]}]}
+        info = {
+            "name": "Show",
+            "piece length": 1,
+            "pieces": b"x" * 20,
+            "files": [{"length": 5, "path": ["..", "x.mkv"]}],
+        }
         self.assertEqual(st.parse_torrent(bencode({"info": info}))["files"], [("Show/../x.mkv", 5)])
 
 
@@ -123,8 +142,9 @@ class Category(unittest.TestCase):
         files = [("F/film.mkv", 600 * MB), ("F/extras.bin", 900 * MB), ("F/Codec_Installer.exe", 2 * MB)]
         found = st.check_names(files, "software", "Film")
         self.assertIn("codec", " ".join(f["msg"] for f in found if f["level"] == st.WARN))
-        self.assertEqual(st.max_level(st.check_names([("App/setup.exe", 50 * MB), ("App/intro.mp4", 20 * MB)],
-                                                     "software")), st.INFO)
+        self.assertEqual(
+            st.max_level(st.check_names([("App/setup.exe", 50 * MB), ("App/intro.mp4", 20 * MB)], "software")), st.INFO
+        )
 
 
 class NameRules(unittest.TestCase):
@@ -166,8 +186,10 @@ class NameRules(unittest.TestCase):
                 f = st.check_names([(path, 50), ("S/setup.exe", MB)], "software")
                 self.assertIn("mentions a password", " ".join(x["msg"] for x in f))
         # GRUB modules inside a Linux ISO (found by the end-to-end Debian test).
-        inner = [("os.iso.d/boot/grub/arm64-efi/password.mod", 9000),
-                 ("os.iso.d/boot/grub/arm64-efi/password_pbkdf2.mod", 9000)]
+        inner = [
+            ("os.iso.d/boot/grub/arm64-efi/password.mod", 9000),
+            ("os.iso.d/boot/grub/arm64-efi/password_pbkdf2.mod", 9000),
+        ]
         self.assertEqual(st.max_level(st.check_names(inner, "software", inner=True)), st.INFO)
 
     def test_macro_doc(self):
@@ -181,8 +203,12 @@ class NameRules(unittest.TestCase):
         self.assertEqual(st.kind_of(st.ext_of("X.app/Contents/Info.plist")), "exec")
 
     def test_other_bundle_contents_are_programs(self):
-        for path in ("X.framework/Versions/A/X", "Disk.sparsebundle/bands/0", "Inst.pkg/Contents/Archive.pax.gz",
-                     "a/Preview.qlgenerator/Contents/Info.plist"):
+        for path in (
+            "X.framework/Versions/A/X",
+            "Disk.sparsebundle/bands/0",
+            "Inst.pkg/Contents/Archive.pax.gz",
+            "a/Preview.qlgenerator/Contents/Info.plist",
+        ):
             with self.subTest(path):
                 self.assertEqual(st.kind_of(st.ext_of(path)), "exec")
         self.assertEqual(st.ext_of("Show.2024/ep1.mkv"), "mkv")  # a dot in a folder name isn't a bundle
@@ -222,14 +248,18 @@ class Packed(unittest.TestCase):
     def test_upx_packed_programs_get_a_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            for rel, data in {"files/T/packed.exe": b"MZ\x90\x00" + b"\0" * 400 + b"UPX0\x00\x00UPX1\x00" + b"UPX!",
-                              "extracted/a.zip.d/elf": b"\x7fELF" + b"\0" * 100 + b"UPX!",
-                              "files/T/plain.exe": b"MZ\x90\x00" + b"\0" * 400,
-                              "files/T/readme.txt": b"we use UPX! to pack things"}.items():
+            for rel, data in {
+                "files/T/packed.exe": b"MZ\x90\x00" + b"\0" * 400 + b"UPX0\x00\x00UPX1\x00" + b"UPX!",
+                "extracted/a.zip.d/elf": b"\x7fELF" + b"\0" * 100 + b"UPX!",
+                "files/T/plain.exe": b"MZ\x90\x00" + b"\0" * 400,
+                "files/T/readme.txt": b"we use UPX! to pack things",
+            }.items():
                 (d / rel).parent.mkdir(parents=True, exist_ok=True)
                 (d / rel).write_bytes(data)
             found = st.packed_programs(d)
-        self.assertEqual(sorted((f["path"], f["level"]) for f in found), [("T/packed.exe", st.WARN), ("a.zip.d/elf", st.WARN)])
+        self.assertEqual(
+            sorted((f["path"], f["level"]) for f in found), [("T/packed.exe", st.WARN), ("a.zip.d/elf", st.WARN)]
+        )
 
 
 class MacAndWindowsTricks(unittest.TestCase):
@@ -239,8 +269,20 @@ class MacAndWindowsTricks(unittest.TestCase):
         return st.max_level(st.check_names([("Movie.2160p.mkv", 4 * 1024**3), (path, 2000)], category, "Movie 2160p"))
 
     def test_mac_executables_in_a_movie(self):
-        for ext in ("terminal", "dylib", "applescript", "prefPane", "scptd", "saver", "osax", "xpc", "bundle",
-                    "plugin", "fileloc", "action"):
+        for ext in (
+            "terminal",
+            "dylib",
+            "applescript",
+            "prefPane",
+            "scptd",
+            "saver",
+            "osax",
+            "xpc",
+            "bundle",
+            "plugin",
+            "fileloc",
+            "action",
+        ):
             with self.subTest(ext):
                 self.assertEqual(self.level(f"Movie/extra.{ext}"), st.DANGER)
 
@@ -292,8 +334,9 @@ class MalformedTorrents(unittest.TestCase):
             "file entry is a number": b"d4:infod5:filesli1ee6:pieces1:xee",
             "length is text": bencode({"info": {"name": "a", "pieces": b"x" * 20, "length": "big"}}),
             "files is a dict": bencode({"info": {"name": "a", "pieces": b"x" * 20, "files": {"a": 1}}}),
-            "path is a number": bencode({"info": {"name": "a", "pieces": b"x" * 20,
-                                                  "files": [{"length": 1, "path": 5}]}}),
+            "path is a number": bencode(
+                {"info": {"name": "a", "pieces": b"x" * 20, "files": [{"length": 1, "path": 5}]}}
+            ),
             "negative size": bencode({"info": {"name": "a", "pieces": b"x" * 20, "length": -5}}),
         }
         for label, blob in cases.items():
@@ -305,12 +348,14 @@ class ConfigValues(unittest.TestCase):
     """The rule the CLI (bash), the app and the VM all follow."""
 
     def test_rule(self):
-        for raw, want in [("~/Downloads/SafeTorrents", "~/Downloads/SafeTorrents"),
-                          ("  yes   # turn it on", "yes"),
-                          ('"~/My #1 Shows"  # quoted', "~/My #1 Shows"),
-                          ("'single quoted' # note", "single quoted"),
-                          ("a#b", "a#b"),
-                          ("", "")]:
+        for raw, want in [
+            ("~/Downloads/SafeTorrents", "~/Downloads/SafeTorrents"),
+            ("  yes   # turn it on", "yes"),
+            ('"~/My #1 Shows"  # quoted', "~/My #1 Shows"),
+            ("'single quoted' # note", "single quoted"),
+            ("a#b", "a#b"),
+            ("", ""),
+        ]:
             self.assertEqual(st.config_value(raw), want, raw)
 
 

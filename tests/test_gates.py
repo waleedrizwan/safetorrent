@@ -1,4 +1,5 @@
 """Tests for host/gates.py: the download gates decided on the Mac, whatever the VM agent says."""
+
 import importlib.util
 import os
 import shutil
@@ -24,26 +25,44 @@ additionalDisks:
   format: true
 """
 FW = {
-    "ipt4": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN",
-             "-A ST_OUT -d 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 -j REJECT",
-             "-A ST_OUT -o wg0 -j RETURN", "-A ST_OUT -m mark --mark 0xca6c -j RETURN",
-             "-A ST_OUT -j REJECT --reject-with icmp-port-unreachable"],
+    "ipt4": [
+        "-N ST_OUT",
+        "-A ST_OUT -o lo -j RETURN",
+        "-A ST_OUT -d 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 -j REJECT",
+        "-A ST_OUT -o wg0 -j RETURN",
+        "-A ST_OUT -m mark --mark 0xca6c -j RETURN",
+        "-A ST_OUT -j REJECT --reject-with icmp-port-unreachable",
+    ],
     "ipt6": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN", "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"],
 }
 
 
 def facts(**over):
-    f = {"wg": "up", "handshake": str(NOW - 30), "now": str(NOW), "defs": str(NOW - 86400),
-         "exit_ip": "185.159.157.1", **over}
+    f = {
+        "wg": "up",
+        "handshake": str(NOW - 30),
+        "now": str(NOW),
+        "defs": str(NOW - 86400),
+        "exit_ip": "185.159.157.1",
+        **over,
+    }
     lines = [f"{k}={v}" for k, v in f.items() if v is not None]
     lines += [f"{k}={r}" for k in ("ipt4", "ipt6") for r in over.get("_" + k, FW[k])]
     return "\n".join(ln for ln in lines if not ln.startswith("_"))
 
 
 def evaluate(**over):
-    args = dict(lima_version="limactl version 2.3.0", vm_yaml=SEALED_YAML, cfg={"USE_VPN": "yes"},
-                wg_conf_exists=True, facts_text=facts(), mac_ip="81.2.69.160", mac_now=NOW,
-                sealed_at=str(NOW - 86400), sealed_exists=True)
+    args = {
+        "lima_version": "limactl version 2.3.0",
+        "vm_yaml": SEALED_YAML,
+        "cfg": {"USE_VPN": "yes"},
+        "wg_conf_exists": True,
+        "facts_text": facts(),
+        "mac_ip": "81.2.69.160",
+        "mac_now": NOW,
+        "sealed_at": str(NOW - 86400),
+        "sealed_exists": True,
+    }
     args.update(over)
     return gates.evaluate(**args)
 
@@ -58,9 +77,12 @@ class Gates(unittest.TestCase):
         self.assertEqual(evaluate(lima_version="limactl version 3.0.1"), [])
 
     def test_unsealed_vm_blocks(self):
-        for yaml in ("", SEALED_YAML.replace("plain: true", "plain: false"),
-                     SEALED_YAML.replace("hostLoopback: false", "hostLoopback: true"),
-                     SEALED_YAML.replace("mounts: []", "mounts:\n- location: ~")):
+        for yaml in (
+            "",
+            SEALED_YAML.replace("plain: true", "plain: false"),
+            SEALED_YAML.replace("hostLoopback: false", "hostLoopback: true"),
+            SEALED_YAML.replace("mounts: []", "mounts:\n- location: ~"),
+        ):
             self.assertTrue(any("isolation" in p or "config" in p for p in evaluate(vm_yaml=yaml)), yaml)
 
     def test_quarantine_disk_is_required(self):
@@ -88,7 +110,7 @@ class Gates(unittest.TestCase):
         self.assertTrue(any("kill switch" in p for p in evaluate(facts_text=facts(_ipt4=no_kill))))
         no_lan = [r for r in FW["ipt4"] if "192.168" not in r]
         self.assertTrue(any("home network" in p for p in evaluate(facts_text=facts(_ipt4=no_lan))))
-        ipv6_open = FW["ipt6"][:2] + ["-A ST_OUT -o wg0 -j RETURN"] + FW["ipt6"][2:]
+        ipv6_open = [*FW["ipt6"][:2], "-A ST_OUT -o wg0 -j RETURN", *FW["ipt6"][2:]]
         self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=ipv6_open))))
         self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=[]))))
         self.assertTrue(evaluate(facts_text=facts(_ipt4=[])))
@@ -153,13 +175,25 @@ class CliBase(unittest.TestCase):
         (self.conf / "wg0.conf").write_text("[Interface]\n")
         self.log = self.tmp / "log"
         now = str(int(time.time()))
-        self.env = {**os.environ, "HOME": str(self.tmp / "home"), "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                    "FAKE_LOG": str(self.log), "FAKE_VM_DIR": str(self.vm_dir), "LC_ALL": "en_US.UTF-8",
-                    "FAKE_FACTS": facts(wg="down", now=now, defs=now)}
+        self.env = {
+            **os.environ,
+            "HOME": str(self.tmp / "home"),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_LOG": str(self.log),
+            "FAKE_VM_DIR": str(self.vm_dir),
+            "LC_ALL": "en_US.UTF-8",
+            "FAKE_FACTS": facts(wg="down", now=now, defs=now),
+        }
 
     def st(self, *args):
-        return subprocess.run([str(ROOT / "safetorrent"), *args], env=self.env, capture_output=True, text=True,
-                              timeout=120)
+        return subprocess.run(
+            [str(ROOT / "safetorrent"), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
