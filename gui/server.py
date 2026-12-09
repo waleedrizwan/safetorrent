@@ -278,11 +278,12 @@ def vm_age_check() -> dict[str, Any] | None:
 CHECK_STATES = {"ok", "warn", "block"}
 
 
-def sanitize_health(h) -> dict:
+def sanitize_health(raw: object) -> dict[str, Any]:
     """The VM's health report, checked like sanitize_item: it goes into the page."""
-    h = h if isinstance(h, dict) else {}
-    checks = []
-    for c in h.get("checks") if isinstance(h.get("checks"), list) else []:
+    h: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    checks: list[dict[str, Any]] = []
+    raw_checks = h.get("checks")
+    for c in raw_checks if isinstance(raw_checks, list) else []:
         if isinstance(c, dict):
             checks.append(
                 {

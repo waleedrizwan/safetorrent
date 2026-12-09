@@ -22,6 +22,7 @@ CONTROL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\xc2[\x80-\x9f]")
 
 
 def clean(data: bytes) -> bytes:
+    """Return data with every control character but the allowed sequences turned into "?"."""
     out, pos = [], 0
     for m in ALLOWED.finditer(data):
         out.append(CONTROL.sub(b"?", data[pos : m.start()]))
@@ -32,11 +33,13 @@ def clean(data: bytes) -> bytes:
 
 
 def write(data: bytes) -> None:
+    """Write all of data to stdout, unbuffered."""
     while data:
         data = data[os.write(1, data) :]
 
 
 def main() -> None:
+    """Filter stdin to stdout until end of input, never splitting an escape sequence."""
     carry = b""
     while True:
         chunk = os.read(0, 65536)

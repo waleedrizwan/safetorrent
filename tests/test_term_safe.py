@@ -13,7 +13,9 @@ import term_safe  # noqa: E402
 
 
 def through(data: bytes) -> bytes:
-    return subprocess.run([sys.executable, "-I", str(FILTER)], input=data, capture_output=True, timeout=30).stdout
+    return subprocess.run(
+        [sys.executable, "-I", str(FILTER)], input=data, capture_output=True, timeout=30, check=False
+    ).stdout
 
 
 class TermSafe(unittest.TestCase):

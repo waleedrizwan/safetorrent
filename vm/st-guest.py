@@ -2762,7 +2762,8 @@ def signed_for_code(certs_text: str) -> bool:
     meant for signing programs. The CA file is the system's web (TLS) roots plus
     Microsoft's, and osslsigncode before 2.11 doesn't check a certificate's purpose, so a
     free website certificate would otherwise pass. Every end certificate must allow code
-    signing (or, for the timestamp's, timestamping), and at least one code signing."""
+    signing (or, for the timestamp's, timestamping), and at least one code signing.
+    """
 
     def eku(cert: str) -> str:
         m = re.search(r"X509v3 Extended Key Usage:[^\n]*\n\s*([^\n]*)", cert)
@@ -2773,6 +2774,66 @@ def signed_for_code(certs_text: str) -> bool:
     return any("Code Signing" in eku(c) for c in ends) and all(
         "Code Signing" in eku(c) or "Time Stamping" in eku(c) for c in ends
     )
+
+
+def fetch_crls(d: Path, verify_output: str, work: Path) -> bytes:
+    """Fetch the revocation lists a signature names, as the torrent user; returns them as PEM."""
+    crls = b""
+    for n, url in enumerate(sorted(set(CDP_RE.findall(verify_output)))[:MAX_CRLS]):
+        dest = work / f"crl-{n}.der"
+        got = run_step(
+            ["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30", "-o", str(dest), url],
+            step_unit("crl", d.name),
+            "RuntimeMaxSec=60",
+            *aria2_sandbox(work),
+            capture_output=True,
+        )
+        if got.returncode == 0:
+            try:
+                with open_nofollow(dest) as fh:
+                    crls += der_to_pem_crl(fh.read(5_000_001))
+            except OSError:
+                pass
+    return crls
+
+
+def save_crls(work: Path, crls: bytes) -> Path | None:
+    """Write the revocation lists for osslsigncode, never through a planted link; None if refused."""
+    # work/ belongs to the torrent user, so root must not follow anything planted there: a
+    # link at crls.pem would have root write lines of the CRL (attacker-chosen base64)
+    # into a file of the link's choosing. O_EXCL refuses any existing name, links included.
+    crl_file = work / "crls.pem"
+    with contextlib.suppress(FileNotFoundError):
+        crl_file.unlink()
+    try:
+        fd = os.open(crl_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        return None
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(crls)
+    return crl_file
+
+
+def code_signing_certificate(d: Path, path: Path, work: Path) -> bool:
+    """Return True if a verified signature's certificates are meant for signing programs."""
+    sig = work / "signature.pem"
+    run_step(
+        ["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
+        step_unit("authenticode", d.name),
+        "RuntimeMaxSec=300",
+        *offline_sandbox("512M", work),
+        capture_output=True,
+    )
+    certs = run_step(
+        ["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
+        step_unit("authenticode", d.name),
+        "RuntimeMaxSec=60",
+        *offline_sandbox("512M"),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    return certs.returncode == 0 and signed_for_code(certs.stdout)
 
 
 def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str]:
@@ -2808,61 +2869,19 @@ def authenticode(d: Path, path: Path, work: Path, roots: Path) -> tuple[str, str
 
     first = verify()
     text = first.stdout + first.stderr
-    if "No signature found" in text:
-        return "unsigned", ""
-    if "MISMATCH" in text:
-        return "tampered", ""
-    crls = b""
-    for n, url in enumerate(sorted(set(CDP_RE.findall(text)))[:MAX_CRLS]):
-        dest = work / f"crl-{n}.der"
-        got = run_step(
-            ["curl", "-fsSL", "--proto", "=http,https", "--max-filesize", "5000000", "-m", "30", "-o", str(dest), url],
-            step_unit("crl", d.name),
-            "RuntimeMaxSec=60",
-            *aria2_sandbox(work),
-            capture_output=True,
-        )
-        if got.returncode == 0:
-            try:
-                with open_nofollow(dest) as fh:
-                    crls += der_to_pem_crl(fh.read(5_000_001))
-            except OSError:
-                pass
-    if not crls:
-        return "invalid", "its certificate's revocation list couldn't be fetched"
-    # work/ belongs to the torrent user, so root must not follow anything planted there: a
-    # link at crls.pem would have root write lines of the CRL (attacker-chosen base64)
-    # into a file of the link's choosing. O_EXCL refuses any existing name, links included.
-    crl_file = work / "crls.pem"
-    with contextlib.suppress(FileNotFoundError):
-        crl_file.unlink()
-    try:
-        fd = os.open(crl_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    except OSError:
+    for marker, verdict in (("No signature found", "unsigned"), ("MISMATCH", "tampered")):
+        if marker in text:
+            return verdict, ""
+    crls = fetch_crls(d, text, work)
+    crl_file = save_crls(work, crls) if crls else None
+    if crl_file is None:
+        if not crls:
+            return "invalid", "its certificate's revocation list couldn't be fetched"
         return "invalid", "its revocation list couldn't be saved for checking (possible tampering)"
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(crls)
     second = verify("-CRLfile", str(crl_file), "-TSA-CRLfile", str(crl_file))
     out = second.stdout + second.stderr
     if second.returncode == 0 and "Succeeded" in out:
-        sig = work / "signature.pem"
-        run_step(
-            ["osslsigncode", "extract-signature", "-pem", "-in", str(path), "-out", str(sig)],
-            step_unit("authenticode", d.name),
-            "RuntimeMaxSec=300",
-            *offline_sandbox("512M", work),
-            capture_output=True,
-        )
-        certs = run_step(
-            ["openssl", "pkcs7", "-in", str(sig), "-print_certs", "-text", "-noout"],
-            step_unit("authenticode", d.name),
-            "RuntimeMaxSec=60",
-            *offline_sandbox("512M"),
-            capture_output=True,
-            text=True,
-            errors="replace",
-        )
-        if certs.returncode != 0 or not signed_for_code(certs.stdout):
+        if not code_signing_certificate(d, path, work):
             return "invalid", "its certificate isn't one for signing programs"
         signer = re.search(r"Signer #0:\s*\n\s*Subject: .*?CN=([^/\n]+)", out)
         return "valid", signer.group(1).strip() if signer else "an identified publisher"

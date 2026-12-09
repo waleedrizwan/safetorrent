@@ -28,8 +28,10 @@ def sandbox(stage: str, python_home: str = "") -> list[str]:
     def real(p):
         return os.path.realpath(p)
 
-    dev = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True).stdout.strip()
-    tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+    dev = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, check=False).stdout.strip()
+    tmp = subprocess.run(
+        ["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, check=False
+    ).stdout.strip()
     return [
         SANDBOX_EXEC,
         "-f",
@@ -140,9 +142,11 @@ class Receive(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         stream = io.BytesIO(tar_of([(f"d{i}", tarfile.DIRTYPE, b"") for i in range(6)]))
-        with unittest.mock.patch.object(mod, "MAX_ENTRIES", 5):
-            with self.assertRaisesRegex(mod.Refused, "more than 5 files and folders"):
-                mod.receive(str(self.stage), 10, stream)
+        with (
+            unittest.mock.patch.object(mod, "MAX_ENTRIES", 5),
+            self.assertRaisesRegex(mod.Refused, "more than 5 files and folders"),
+        ):
+            mod.receive(str(self.stage), 10, stream)
 
     def test_truncated_stream_is_refused(self):
         data = tar_of([("a.mkv", tarfile.REGTYPE, b"x" * 100000)])
@@ -216,7 +220,11 @@ class Receive(unittest.TestCase):
         ):
             with self.subTest(probe):
                 res = subprocess.run(
-                    [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe], capture_output=True, text=True, timeout=60
+                    [*sandbox(stage), "/usr/bin/python3", "-I", "-c", probe],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
                 )
                 self.assertNotEqual(res.returncode, 0, res.stderr)
                 self.assertIn("Operation not permitted", res.stderr)
@@ -233,6 +241,7 @@ class Receive(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         self.assertEqual(res.stdout.strip(), "0", res.stderr)
 

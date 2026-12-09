@@ -46,8 +46,8 @@ install them.) Then:
 - **AI review (optional):** set `AI_REVIEW=yes` and `ANTHROPIC_API_KEY=…` to have Claude look
   over each scan for things no single check catches. It can only add warnings.
   Each scan sends the file list, the findings and readable text from programs
-  to Anthropic, and costs a few cents. The review runs in the VM, so the key is
-  copied there only while `AI_REVIEW` is on.
+  to Anthropic, and costs a few cents. The Mac makes the call, so the key never
+  goes into the VM.
 
 ## Commands you'll actually use
 

@@ -96,19 +96,24 @@ def write_file(stage_fd: int, parts: list[str], src: IO[bytes], member: tarfile.
             os.utime(out.fileno(), (mtime, mtime))
 
 
+def check_space(stage_fd: int, limit: int) -> None:
+    """Refuse the copy unless the Mac's disk has room for it plus SPARE_BYTES to spare."""
+    fs = os.fstatvfs(stage_fd)
+    free = fs.f_bavail * fs.f_frsize
+    if limit + SPARE_BYTES > free:
+        raise Refused(
+            f"not enough free space: it needs {limit // 1024**2:,} MB plus "
+            f"{SPARE_BYTES // 1024**3} GB spare, and {free // 1024**2:,} MB is free"
+        )
+
+
 def receive(stage: str, limit: int, stream: IO[bytes]) -> None:
     """Unpack the tar stream into the empty staging folder, enforcing the size limit."""
     stage_fd = os.open(stage, DIR_FLAGS)
     try:
         if os.listdir(stage_fd):
             raise Refused("the staging folder isn't empty")
-        fs = os.fstatvfs(stage_fd)
-        free = fs.f_bavail * fs.f_frsize
-        if limit + SPARE_BYTES > free:
-            raise Refused(
-                f"not enough free space: it needs {limit // 1024**2:,} MB plus "
-                f"{SPARE_BYTES // 1024**3} GB spare, and {free // 1024**2:,} MB is free"
-            )
+        check_space(stage_fd, limit)
         total = entries = 0
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for m in tar:

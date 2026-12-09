@@ -79,7 +79,9 @@ class VmConfig(unittest.TestCase):
             "FAKE_LOG": str(tmp / "log"),
             "LC_ALL": "en_US.UTF-8",
         }
-        res = subprocess.run([str(ROOT / "safetorrent"), "sync"], env=env, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(
+            [str(ROOT / "safetorrent"), "sync"], env=env, capture_output=True, text=True, timeout=30, check=False
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         sent = tmp / "log.pushed" / "config"
         self.assertEqual(stat.S_IMODE(sent.stat().st_mode), 0o600)

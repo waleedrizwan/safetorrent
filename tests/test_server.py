@@ -206,7 +206,7 @@ class LauncherProof(ServerBase):
         import hmac
 
         nonce = "ab" * 16
-        status, _, res = self.request("GET", f"/ping?nonce={nonce}", token=False)
+        status, _, _res = self.request("GET", f"/ping?nonce={nonce}", token=False)
         self.assertEqual(status, 200)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         conn.request("GET", f"/ping?nonce={nonce}")
@@ -229,7 +229,12 @@ class LauncherProof(ServerBase):
         (stub / "open").chmod(0o755)
         env = dict(os.environ, HOME=home, SAFETORRENT_PORT=str(port), PATH=f"{stub}:/usr/bin:/bin")
         return subprocess.run(
-            ["/bin/bash", str(root / "gui" / "launch.sh")], env=env, capture_output=True, text=True, timeout=60
+            ["/bin/bash", str(root / "gui" / "launch.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
 
     def test_launcher_never_sends_the_token_to_an_impostor(self):
@@ -247,7 +252,7 @@ class LauncherProof(ServerBase):
                 self.end_headers()
                 self.wfile.write(b"safetorrent")
 
-            do_GET = do_POST = handle_one
+            do_GET = do_POST = handle_one  # noqa: N815 - BaseHTTPRequestHandler's names
 
         port = free_port()
         fake = http.server.ThreadingHTTPServer(("127.0.0.1", port), Impostor)
