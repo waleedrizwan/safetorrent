@@ -33,9 +33,9 @@ case "$1" in
         if [[ -n "${FAKE_TAR:-}" ]]; then cat "$FAKE_TAR"; else COPYFILE_DISABLE=1 tar -C "$FAKE_VM_FILES" -cf - .; fi ;;
       release-info)
         # A second answer, if set, plays a rescan that finished after the Nth question
-        # (default 2: the first look, then the check after the pre-copy rescan).
+        # (default 4: the first look, the lookups' before and after, then the check after the rescan).
         n=$(( $(cat "$FAKE_LOG.asked" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.asked"
-        if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-2} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
+        if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-4} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
         else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
       refresh-defs|rescan|vpn) echo "$1" >> "$FAKE_LOG.vm" ;;
       # K-1: the VM asks for lookups and gets the Mac's answers on stdin.
@@ -361,6 +361,8 @@ class Release(unittest.TestCase):
         self.assertIn("the drive No Such Drive st-test isn't connected", res.stderr)
         self.assertIn("stays in quarantine", res.stderr)
         self.assertFalse(any("mark-released" in c for c in self.calls()))
+        # Refused before the slow part: no definition update or rescan for a missing drive.
+        self.assertFalse(Path(str(self.log) + ".vm").exists())
 
     def assert_special_refused(self):
         res = self.release("scanned", "CLEAN")
