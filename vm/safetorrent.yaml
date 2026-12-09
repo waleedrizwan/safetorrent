@@ -1,7 +1,7 @@
 # Lima VM for safetorrent: an isolated Linux box that downloads and scans
 # torrents. Nothing from the Mac is shared into it; files only move out when
 # the host-side `safetorrent release` copies a scanned download.
-minimumLimaVersion: 2.0.0
+minimumLimaVersion: 2.3.0
 
 base:
 - template:_images/ubuntu-24.04
@@ -12,7 +12,23 @@ memory: 3GiB   # ClamAV needs ~1.5GiB to load its signature database
 disk: 80GiB    # sparse: only uses Mac disk space as downloads fill it
 
 # Isolation: no shared folders, no containers, no SSH agent, no port forwards.
+# Plain mode also leaves out Lima's guest agent; provisioning still runs.
+plain: true
+# The guest can't reach services on the Mac's loopback (the app on 127.0.0.1:8765)
+# through host.lima.internal. Needs vmType vz and Lima 2.3.0.
+networkOpts:
+  hostLoopback: false
 mounts: []
+# Downloads live on their own disk (created by `safetorrent setup`), so the system disk
+# can be restored to its sealed copy after every job without losing what's held in
+# quarantine. The provision script formats it on first boot (ext4, label lima-stq; Lima's
+# own formatting is skipped in plain mode) and mounts it
+# noexec,nosuid,nodev at /srv/quarantine.
+additionalDisks:
+- name: stq
+  format: true
+  fsType: ext4
+  mount: false
 containerd:
   system: false
   user: false
@@ -33,6 +49,36 @@ provision:
   script: |
     #!/bin/bash
     set -eux -o pipefail
+    # No IPv6 in the guest at all (every boot, before anything else runs).
+    printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+      > /etc/sysctl.d/90-safetorrent.conf
+    sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+    # The quarantine disk, every boot: nothing on it can run, and no setuid or devices.
+    install -d -m 755 /srv/quarantine
+    if ! mountpoint -q /srv/quarantine; then
+      dev=$(blkid -L lima-stq || true)
+      if [ -z "$dev" ]; then
+        # plain mode skips Lima's boot script that formats additionalDisks, so on the
+        # first boot the disk is blank. Format it only if exactly one whole disk is
+        # blank: not the root disk, no partitions, no filesystem or partition table.
+        root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+        blank=()
+        for d in $(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+          [ "$d" = "$root" ] && continue
+          [ "$(lsblk -no NAME "/dev/$d" | wc -l)" -eq 1 ] || continue
+          [ -z "$(wipefs -n "/dev/$d")" ] || continue
+          blank+=("/dev/$d")
+        done
+        if [ "${#blank[@]}" -eq 1 ]; then
+          mkfs.ext4 -q -L lima-stq "${blank[0]}"
+          dev=${blank[0]}
+        fi
+      fi
+      [ -n "$dev" ] || { echo >&2 "the quarantine disk (label lima-stq) is missing"; exit 1; }
+      mount -o noexec,nosuid,nodev "$dev" /srv/quarantine
+    fi
+    chown root:root /srv/quarantine
+    chmod 755 /srv/quarantine
     [ -f /var/lib/safetorrent/.provisioned ] && exit 0
     export DEBIAN_FRONTEND=noninteractive
     apt-get update

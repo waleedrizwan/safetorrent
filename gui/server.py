@@ -142,15 +142,15 @@ def public_settings() -> dict:
     return {
         "vt_key_set": bool(key),
         "vt_key_hint": ("…" + key[-4:]) if key else "",
-        "use_vpn": cfg.get("USE_VPN", "no").lower() in ("yes", "true", "1"),
+        "use_vpn": cfg.get("USE_VPN", "yes").lower() in ("yes", "true", "1"),
         "vpn_config_present": (CONF_DIR / "wg0.conf").exists(),
-        "download_dir": cfg.get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents"),
+        "download_dir": cfg.get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents.noindex"),
         "seed_minutes": cfg.get("SEED_MINUTES", "0"),
     }
 
 
 def download_dir() -> Path:
-    raw = read_config().get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents")
+    raw = read_config().get("DOWNLOAD_DIR", "~/Downloads/SafeTorrents.noindex")
     return Path(os.path.expanduser(raw))
 
 
@@ -193,6 +193,7 @@ class State:
     busy: dict = {}              # operation name -> human label
     release_errors: dict = {}    # item id -> message
     auto_released: set = set()
+    looked_up: set = set()
     wake = threading.Event()
 
 
@@ -328,6 +329,23 @@ def ensure_vm_running() -> None:
                 pass
 
 
+HOLD_SECONDS = 86400
+
+
+def hold_over(item_id: str, verdict: str) -> bool:
+    """S-3: the same day-long hold the CLI keeps (its record is "<first seen> <verdict>")."""
+    hold_dir = CONF_DIR / "holds"
+    path = hold_dir / item_id
+    try:
+        first = int(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        hold_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text(f"{int(time.time())} {verdict}\n")
+        return False
+    return time.time() >= first + HOLD_SECONDS
+
+
 def items_worker() -> None:
     while True:
         try:
@@ -341,8 +359,15 @@ def items_worker() -> None:
                     threading.Thread(target=refresh_health, daemon=True).start()
                 for m in list(State.items):
                     verdict = (m.get("scan") or {}).get("verdict")
-                    if (m["status"] == "scanned" and verdict == "CLEAN" and m.get("auto_release")
-                            and m["id"] not in State.auto_released):
+                    lookups = (m.get("scan") or {}).get("lookups")
+                    # K-1: the Mac makes the VirusTotal/AI calls (the keys never enter the VM).
+                    if m["status"] == "scanned" and lookups in ("pending", "ai"):
+                        key = (m["id"], (m.get("scan") or {}).get("at"))
+                        if key not in State.looked_up:
+                            State.looked_up.add(key)
+                            threading.Thread(target=lambda i=m["id"]: _quiet(cli, "lookups", i), daemon=True).start()
+                    if (m["status"] == "scanned" and verdict == "CLEAN" and lookups == "done" and m.get("auto_release")
+                            and m["id"] not in State.auto_released and hold_over(m["id"], verdict)):
                         State.auto_released.add(m["id"])
                         threading.Thread(target=lambda i=m["id"]: _quiet(release, i), daemon=True).start()
         except Exception:
@@ -399,6 +424,15 @@ def api_state(_body) -> dict:
         }
 
 
+def mac_gate() -> None:
+    """The download gates decided on the Mac (host/gates.py via `safetorrent gate`), not
+    by the VM agent, whose health answer a compromised VM could fake. Raises if any fail."""
+    try:
+        cli("gate", timeout=300)
+    except subprocess.TimeoutExpired:
+        raise ApiError("The safety checks took too long; downloads are blocked.") from None
+
+
 def api_add(body) -> dict:
     if State.health and State.health.get("blocked"):
         raise ApiError("Downloads are blocked until the safety checks pass.")
@@ -415,6 +449,7 @@ def api_add(body) -> dict:
             raise ApiError("That .torrent file couldn't be read.") from None
     else:
         raise ApiError("Paste a magnet link or choose a .torrent file.")
+    mac_gate()  # fetching the file list already talks to peers
     stage = Path(tempfile.mkdtemp())
     path = stage / ("src-" + secrets.token_hex(6) + suffix)
     path.write_bytes(data)
@@ -445,6 +480,7 @@ def item_action(item_id: str, action: str, body) -> dict:
     if not re.fullmatch(r"[0-9a-f]{6,40}", item_id):
         raise ApiError("Unknown download.")
     if action == "start":
+        mac_gate()
         guest("start", item_id, *(["--force"] if body.get("force") else []))
     elif action == "scan":
         guest("start", item_id, "--scan-only")
@@ -491,7 +527,7 @@ def api_settings(body) -> dict:
         if not d or d.splitlines() != [d] or any(ord(c) < 32 or ord(c) == 127 for c in d):
             raise ApiError("Choose a folder for finished downloads.")
         if not (d.startswith("/") or d == "~" or d.startswith("~/")):
-            raise ApiError("Use a full path for the downloads folder, like ~/Downloads/SafeTorrents.")
+            raise ApiError("Use a full path for the downloads folder, like ~/Downloads/SafeTorrents.noindex.")
         updates["DOWNLOAD_DIR"] = d
     if "seed_minutes" in body:
         try:

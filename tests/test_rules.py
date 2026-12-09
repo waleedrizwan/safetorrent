@@ -12,6 +12,29 @@ spec.loader.exec_module(st)
 MB = 1024**2
 
 
+def agent_step(cmd):
+    """If cmd runs one of the agent's unprivileged parsing steps (inside a systemd-run unit
+    as the torrent user), run it here in-process and return its result; otherwise None.
+    Lets tests that fake `run` keep exercising the real parsing code."""
+    import argparse
+    import contextlib
+    import io
+    import subprocess
+    if cmd and cmd[0] == "systemd-run":
+        assert "User=torrent" in cmd, cmd  # parsing never runs as root
+        cmd = cmd[cmd.index("--") + 1:]
+    if cmd[:3] != ["/usr/bin/python3", "-I", str(st.AGENT)] or cmd[3] not in ("parse-torrent", "inspect"):
+        return None
+    ns = argparse.Namespace(inner=False, prefix="", name="")
+    for a in cmd[4:]:
+        key, _, value = a[2:].partition("=")
+        setattr(ns, key, value if _ else True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = st.UNPRIVILEGED[cmd[3]](ns, {})
+    return subprocess.CompletedProcess(cmd, rc, buf.getvalue(), "")
+
+
 def bencode(v) -> bytes:
     if isinstance(v, int):
         return b"i%de" % v
@@ -22,6 +45,17 @@ def bencode(v) -> bytes:
     if isinstance(v, list):
         return b"l" + b"".join(map(bencode, v)) + b"e"
     return b"d" + b"".join(bencode(k) + bencode(v[k]) for k in sorted(v)) + b"e"
+
+
+class Run(unittest.TestCase):
+    def test_input_is_passed_to_the_command(self):
+        # iptables-restore gets its rules on stdin; run() must not also set stdin.
+        res = st.run(["cat"], input="rules\n", text=True, capture_output=True)
+        self.assertEqual(res.stdout, "rules\n")
+
+    def test_stdin_is_closed_by_default(self):
+        res = st.run(["cat"], text=True, capture_output=True)
+        self.assertEqual(res.stdout, "")
 
 
 class ParseTorrent(unittest.TestCase):

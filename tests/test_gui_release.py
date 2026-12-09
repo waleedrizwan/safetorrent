@@ -22,8 +22,8 @@ class SyncThread:
         self.target()
 
 
-def item(status="scanned", verdict="CLEAN", auto=True, id=ID):
-    return {"id": id, "status": status, "auto_release": auto, "scan": {"verdict": verdict} if verdict else None}
+def item(status="scanned", verdict="CLEAN", auto=True, id=ID, lookups="done"):
+    return {"id": id, "status": status, "auto_release": auto, "scan": {"verdict": verdict, "lookups": lookups} if verdict else None}
 
 
 class AutoRelease(ServerBase):
@@ -35,6 +35,8 @@ class AutoRelease(ServerBase):
         mock.patch.object(self.srv, "vm_status", return_value="Running").start()
         self.release = mock.patch.object(self.srv, "release").start()
         self.wake = mock.patch.object(State, "wake").start()
+        self.hold_patch = mock.patch.object(self.srv, "hold_over", return_value=True)
+        self.hold = self.hold_patch.start()
 
     def tick(self, items=None, n=1):
         """Run the items worker for n passes over the given download list."""
@@ -51,6 +53,36 @@ class AutoRelease(ServerBase):
     def test_clean_released_once(self):
         self.tick([item()], n=3)
         self.assertEqual(self.released(), [ID])
+
+    def test_clean_waits_out_the_day_long_hold(self):
+        self.hold.return_value = False
+        self.tick([item()], n=3)
+        self.assertEqual(self.released(), [])
+        self.hold.return_value = True
+        self.tick([item()])
+        self.assertEqual(self.released(), [ID])
+
+    def test_mac_makes_the_lookups_once_then_releases(self):
+        State = self.srv.State
+        State.looked_up = set()
+        with mock.patch.object(self.srv, "cli", return_value="") as cli:
+            self.tick([item(lookups="pending")], n=3)
+        cli.assert_called_once_with("lookups", ID)
+        self.assertEqual(self.released(), [])  # not until the lookups are in
+        self.tick([item(lookups="done")])
+        self.assertEqual(self.released(), [ID])
+
+    def test_hold_record_is_started_and_kept(self):
+        self.hold_patch.stop()
+        holds = self.srv.CONF_DIR / "holds"
+        with mock.patch.object(self.srv.time, "time", return_value=1_000_000):
+            self.assertFalse(self.srv.hold_over(ID, "CLEAN"))
+        self.assertEqual((holds / ID).read_text(), "1000000 CLEAN\n")
+        with mock.patch.object(self.srv.time, "time", return_value=1_000_000 + 86_399):
+            self.assertFalse(self.srv.hold_over(ID, "CLEAN"))
+        with mock.patch.object(self.srv.time, "time", return_value=1_000_000 + 86_400):
+            self.assertTrue(self.srv.hold_over(ID, "CLEAN"))
+        (holds / ID).unlink()
 
     def test_risky_verdicts_never_auto_released(self):
         for verdict in ("WARNING", "SUSPICIOUS", "INFECTED", None):

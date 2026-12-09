@@ -20,6 +20,7 @@ RID = "abcdef0123"
 FAKE_LIMACTL = r"""#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
+  --version) echo "limactl version ${FAKE_LIMA_VERSION:-2.3.0}" ;;
   list) echo Running ;;
   shell)
     while [[ "$1" != st-guest ]]; do shift; done; shift
@@ -31,10 +32,15 @@ case "$1" in
         sleep "${FAKE_SLEEP:-0}"
         if [[ -n "${FAKE_TAR:-}" ]]; then cat "$FAKE_TAR"; else COPYFILE_DISABLE=1 tar -C "$FAKE_VM_FILES" -cf - .; fi ;;
       release-info)
-        # A second answer, if set, plays a rescan that finished while copying.
-        if [[ -n "${FAKE_RELEASE_INFO2:-}" && -e "$FAKE_LOG.asked" ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
-        else printf '%s\n' "$FAKE_RELEASE_INFO"; fi
-        touch "$FAKE_LOG.asked" ;;
+        # A second answer, if set, plays a rescan that finished after the Nth question
+        # (default 2: the first look, then the check after the pre-copy rescan).
+        n=$(( $(cat "$FAKE_LOG.asked" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.asked"
+        if [[ -n "${FAKE_RELEASE_INFO2:-}" && $n -gt ${FAKE_INFO2_AFTER:-2} ]]; then printf '%s\n' "$FAKE_RELEASE_INFO2"
+        else printf '%s\n' "$FAKE_RELEASE_INFO"; fi ;;
+      refresh-defs|rescan|vpn) echo "$1" >> "$FAKE_LOG.vm" ;;
+      # K-1: the VM asks for lookups and gets the Mac's answers on stdin.
+      lookups) echo "$1" >> "$FAKE_LOG.vm"; req=${FAKE_LOOKUPS:-}; [[ -n "$req" ]] || req='{"vt": []}'; echo "$req" ;;
+      apply-lookups) cat > "$FAKE_LOG.answer"; echo '{}' ;;
       manifest)
         # What the scan saw: FAKE_MANIFEST if given, otherwise the VM's files as they are.
         if [[ -n "${FAKE_MANIFEST:-}" ]]; then cat "$FAKE_MANIFEST"; else /usr/bin/python3 -I -c '
@@ -47,6 +53,7 @@ print(json.dumps({os.path.relpath(os.path.join(d, n), root): [os.path.getsize(os
       mark-released) ;;
       *) echo "unexpected guest call: $*" >&2; exit 9 ;;
     esac ;;
+  copy) mkdir -p "$FAKE_LOG.pushed"; shift; while [[ $# -gt 1 ]]; do cp "$1" "$FAKE_LOG.pushed/"; shift; done ;;
   *) echo "unexpected limactl call: $*" >&2; exit 9 ;;
 esac
 """
@@ -66,13 +73,21 @@ class Release(unittest.TestCase):
         (self.vm_files / "Show").mkdir(parents=True)
         (self.vm_files / "Show" / "ep1.mkv").write_bytes(b"\x1a\x45\xdf\xa3video")
         self.log = self.tmp / "limactl.log"
-        self.downloads = self.home / "Downloads" / "SafeTorrents"
+        self.downloads = self.home / "Downloads" / "SafeTorrents.noindex"
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
                     "FAKE_LOG": str(self.log), "FAKE_VM_FILES": str(self.vm_files),
                     # Terminal's default. macOS's bash 3.2 reads "$var…" as one long name under UTF-8.
                     "LC_ALL": "en_US.UTF-8"}
 
-    def release(self, status, verdict, name="Show", *args, auto="auto"):
+    def expired_hold(self, verdict):
+        """The 24-hour hold (S-3) as already over, for the verdict the VM reports."""
+        holds = self.home / ".config" / "safetorrent" / "holds"
+        holds.mkdir(parents=True, exist_ok=True)
+        (holds / RID).write_text(f"0 {verdict}\n")
+
+    def release(self, status, verdict, name="Show", *args, auto="auto", hold_over=True):
+        if hold_over:
+            self.expired_hold(verdict)
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, status, verdict, auto, name])
         return subprocess.run([str(ROOT / "safetorrent"), "release", RID, *args], env=self.env,
                               capture_output=True, text=True, timeout=30)
@@ -93,8 +108,76 @@ class Release(unittest.TestCase):
         self.assertTrue(any(f"mark-released {RID} {self.downloads / 'Show'}" in c for c in self.calls()))
         self.assertEqual([p.name for p in self.downloads.iterdir()], ["Show"])  # no staging folder or lock left
 
-    def test_warning_is_allowed_when_asked(self):
-        self.assertEqual(self.release("scanned", "WARNING").returncode, 0)
+    def test_old_lima_refuses_before_touching_the_vm(self):
+        self.env["FAKE_LIMA_VERSION"] = "2.2.1"
+        res = self.release("scanned", "CLEAN")
+        self.assertIn("Lima 2.3.0", res.stderr)
+        self.assert_nothing_copied(res)
+        self.assertFalse(any("shell" in c for c in self.calls()))
+
+    def test_fresh_download_is_held_for_a_day(self):
+        res = self.release("scanned", "CLEAN", hold_over=False)
+        self.assertIn("is held until", res.stderr)
+        self.assert_nothing_copied(res)
+        hold = (self.home / ".config" / "safetorrent" / "holds" / RID).read_text().split()
+        self.assertEqual(hold[1], "CLEAN")
+        self.assertAlmostEqual(int(hold[0]), __import__("time").time(), delta=60)
+
+    def test_rescan_with_fresh_definitions_runs_before_the_copy(self):
+        self.release("scanned", "CLEAN")
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan", "lookups"])
+        calls = self.calls()
+        rescan = next(i for i, c in enumerate(calls) if "st-guest rescan" in c)
+        self.assertFalse(any("st-guest send" in c for c in calls[:rescan]))
+
+    def test_changed_verdict_on_the_rescan_blocks(self):
+        self.env["FAKE_INFO2_AFTER"] = "1"
+        self.env["FAKE_RELEASE_INFO2"] = "\t".join([RID, "scanned", "SUSPICIOUS", "auto", "Show", "later"])
+        res = self.release("scanned", "CLEAN")
+        self.assertIn("changed", res.stderr)
+        self.assert_nothing_copied(res)
+
+    def test_no_wait_skips_only_the_day(self):
+        res = self.release("scanned", "CLEAN", "Show", "--no-wait", hold_over=False)
+        self.assertNotIn("is held until", res.stderr)
+        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(),
+                         ["lookups", "refresh-defs", "rescan", "lookups"])
+
+    def test_api_keys_stay_on_the_mac(self):
+        conf = self.home / ".config" / "safetorrent" / "config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text(f"VT_API_KEY={'a' * 64}\n  export ANTHROPIC_API_KEY='sk-secret'\nSEED_MINUTES=5\n")
+        subprocess.run([str(ROOT / "safetorrent"), "vpn"], env=self.env, capture_output=True, text=True, timeout=30)
+        pushed = Path(str(self.log) + ".pushed") / "config"
+        self.assertEqual(pushed.read_text(), "SEED_MINUTES=5\n")
+        self.assertNotIn("a" * 64, self.log.read_text())  # nor on any command line
+
+    def test_a_vm_asking_for_a_non_hash_is_refused_and_nothing_copied(self):
+        conf = self.home / ".config" / "safetorrent" / "config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text(f"VT_API_KEY={'a' * 64}\n")
+        self.env["FAKE_LOOKUPS"] = '{"vt": ["../../users/me?x="]}'
+        res = self.release("scanned", "CLEAN", hold_over=False)
+        self.assertIn("lookups", res.stderr)
+        self.assert_nothing_copied(res)
+
+    def test_warning_needs_force(self):
+        res = self.release("scanned", "WARNING")
+        self.assertIn("stays in quarantine", res.stderr)
+        self.assert_nothing_copied(res)
+        self.assertEqual(self.release("scanned", "WARNING", "Show", "--force").returncode, 0)
+
+    def test_every_verdict_but_clean_exits_nonzero_without_force(self):
+        for verdict in ("WARNING", "UNVOUCHED", "UNSCANNED", "SUSPICIOUS", "INFECTED"):
+            with self.subTest(verdict):
+                self.log.unlink(missing_ok=True)
+                res = self.release("scanned", verdict)
+                self.assertNotEqual(res.returncode, 0)
+                self.assert_nothing_copied(res)
+
+    def test_default_destination_is_noindex(self):
+        self.assertIn('DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents.noindex"', (ROOT / "safetorrent").read_text())
+        self.assertIn("DOWNLOAD_DIR=~/Downloads/SafeTorrents.noindex\n", (ROOT / "config.example").read_text())
 
     def test_bad_verdicts_need_force(self):
         for verdict in ("SUSPICIOUS", "INFECTED", "-"):
@@ -205,9 +288,35 @@ class Release(unittest.TestCase):
         self.assertEqual((self.downloads / "movie.mkv").read_text(), "mine")
         self.assertTrue((self.downloads / f"movie [{RID}].mkv").is_file())
 
+    def test_programs_stay_in_the_vm_without_program(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        (self.vm_files / "Show" / "extra.mp4").write_bytes(b"\x7fELF renamed")
+        (self.vm_files / "Show" / "ep1.mkv").chmod(0o755)
+        res = self.release("scanned", "CLEAN", "Show", "--force")  # past the Mac's check, which flags them
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(p.name for p in (self.downloads / "Show").iterdir()), ["ep1.mkv"])
+        self.assertEqual(os.stat(self.downloads / "Show" / "ep1.mkv").st_mode & 0o111, 0)
+
+    def test_all_programs_releases_nothing(self):
+        shutil.rmtree(self.vm_files / "Show")
+        (self.vm_files / "tool").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "tool", "--force")
+        self.assertIn("--program", res.stderr)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any("mark-released" in c for c in self.calls()))
+
+    def test_program_flag_copies_programs_without_exec_unless_trusted(self):
+        (self.vm_files / "Show" / "player.exe").write_bytes(b"MZ\x90\x00" + b"\0" * 60)
+        res = self.release("scanned", "CLEAN", "Show", "--force", "--program")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        exe = self.downloads / "Show" / "player.exe"
+        self.assertTrue(exe.is_file())
+        self.assertEqual(os.stat(exe).st_mode & 0o111, 0)
+
     def test_only_one_copy_at_a_time(self):
         self.env["FAKE_SLEEP"] = "1"
         self.env["FAKE_RELEASE_INFO"] = "\t".join([RID, "scanned", "CLEAN", "auto", "Show"])
+        self.expired_hold("CLEAN")
         procs = [subprocess.Popen([str(ROOT / "safetorrent"), "release", RID], env=self.env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
         results = [(p.wait(30), p.stderr.read()) for p in procs]
@@ -236,6 +345,7 @@ class Release(unittest.TestCase):
         conf = self.home / ".config" / "safetorrent"
         conf.mkdir(parents=True)
         (conf / "config").write_text("DOWNLOAD_DIR=Downloads/Here\n")
+        self.expired_hold("CLEAN")
         res = subprocess.run([str(ROOT / "safetorrent"), "release", RID], env=dict(
             self.env, FAKE_RELEASE_INFO="\t".join([RID, "scanned", "CLEAN", "auto", "Show"])),
             cwd=self.tmp, capture_output=True, text=True, timeout=30)
@@ -330,8 +440,8 @@ class Release(unittest.TestCase):
     def test_every_file_gets_gatekeeper_quarantine_flag(self):
         (self.vm_files / "Show" / "App.app" / "Contents").mkdir(parents=True)
         (self.vm_files / "Show" / "App.app" / "Contents" / "run").write_bytes(b"#!/bin/sh\n")
-        # An unsigned app in a show: the Mac's own check holds it, so force it through.
-        self.assertEqual(self.release("scanned", "CLEAN", "Show", "--force").returncode, 0)
+        # An unsigned app in a show: the Mac's own check holds it, so force it through, programs included.
+        self.assertEqual(self.release("scanned", "CLEAN", "Show", "--force", "--program").returncode, 0)
         dest = self.downloads / "Show"
         paths = [dest, *dest.rglob("*")]
         self.assertGreater(len(paths), 4)
@@ -349,9 +459,15 @@ class Release(unittest.TestCase):
         self.assertIn("your Mac's own check held it back: Show/Codec_Installer.exe:", res.stderr)
         self.assertFalse(any("mark-released" in c for c in self.calls()))
         self.assertEqual(list(self.downloads.iterdir()), [])
+        # --force overrides the check, but the program itself still stays in the VM...
         res = self.release("scanned", "CLEAN", "Show", "--force")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertTrue((self.downloads / "Show" / "Codec_Installer.exe").exists())
+        self.assertFalse((self.downloads / "Show" / "Codec_Installer.exe").exists())
+        # ...unless --program is given too.
+        res = self.release("scanned", "CLEAN", "Show", "--force", "--program", "--again")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(p.name.startswith("Show") and (p / "Codec_Installer.exe").exists()
+                            for p in self.downloads.iterdir()))
 
     def test_rebuild_asks_first(self):
         res = subprocess.run([str(ROOT / "safetorrent"), "rebuild"], env=self.env, capture_output=True, text=True,

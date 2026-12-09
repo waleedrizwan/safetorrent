@@ -24,18 +24,25 @@ safetorrent: quarantine, scan, then release torrents
       --no-release     keep it in quarantine even if it's clean
   safetorrent list                 everything in quarantine
   safetorrent report <id>          full scan report
-  safetorrent release <id> [--force] [--again]
-                                   copy to your Mac (--force for SUSPICIOUS/INFECTED,
-                                   --again if it's already been copied)
+  safetorrent release <id> [--force] [--again] [--no-wait] [--program]
+                                   copy to your Mac, a day after the scan and after a rescan
+                                   with fresh definitions (--no-wait skips the day).
+                                   Only CLEAN copies without --force;
+                                   WARNING, UNVOUCHED, UNSCANNED, SUSPICIOUS and INFECTED
+                                   all need it. --again if it's already been copied.
+                                   Programs stay in the VM unless you add --program
   safetorrent resume <id>          continue a stopped download
   safetorrent rescan <id>          scan again (e.g. after `update`)
+  safetorrent lookups <id>         redo the VirusTotal/AI lookups (made from the Mac; keys never enter the VM)
   safetorrent purge <id>|all       delete from quarantine
   safetorrent vpn                  show VPN status and the IP peers see
   safetorrent vpn-import <file>    swap in a new Proton WireGuard file (rolls back if it fails)
   safetorrent health               the safety checks that must pass before downloading
+  safetorrent gate                 the same checks decided on this Mac (VPN, leak test, isolation)
   safetorrent stop <id>            pause a download (also: pause <id>)
   safetorrent gui                  open the web app
-  safetorrent update               refresh virus definitions + VM security updates
+  safetorrent update               refresh virus definitions + VM security updates, then re-seal
+  safetorrent reset                put the VM's sealed system disk back now
   safetorrent doctor               check everything is installed
   safetorrent setup                first-time install (VM, config, command)
   safetorrent rebuild [--yes]      delete the VM (and its quarantine) and build a fresh one
@@ -44,11 +51,12 @@ EOF
 }
 
 load_config() {
-  DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents"
-  USE_VPN=no
+  DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents.noindex"
+  USE_VPN=yes
+  VT_KEY="" AI_KEY=""
   if [[ -f "$CONF" ]]; then
     local line
-    line=$(grep -E '^[[:space:]]*(DOWNLOAD_DIR|USE_VPN)=' "$CONF" || true)
+    line=$(grep -E '^[[:space:]]*(DOWNLOAD_DIR|USE_VPN|VT_API_KEY|ANTHROPIC_API_KEY)=' "$CONF" || true)
     while IFS='=' read -r key value; do
       # Same rule as the app and the VM: a quoted value runs to its closing quote;
       # otherwise a comment starts at " #".
@@ -62,6 +70,8 @@ load_config() {
       case "${key// /}" in
         DOWNLOAD_DIR) DOWNLOAD_DIR="$value" ;;
         USE_VPN) USE_VPN="$value" ;;
+        VT_API_KEY) VT_KEY="$value" ;;
+        ANTHROPIC_API_KEY) AI_KEY="$value" ;;
       esac
     done <<< "$line"
   fi
@@ -89,6 +99,77 @@ vm_age_note() {
   fi
 }
 
+# ---- sealed system disk (V-1)
+# The VM's system disk is restored to a sealed copy after every job, so anything a
+# download did to the system (as root or not) is gone before the next one. Downloads
+# live on a separate disk (QDISK, mounted noexec at /srv/quarantine), which is kept.
+# The sealed copy sits next to Lima's own disk and is an APFS clone, so it's instant.
+QDISK=stq
+REVERT_FAILED="$CONF_DIR/revert-failed"
+
+vm_dir() { limactl list --format '{{.Dir}}' "$VM" 2>/dev/null; }
+
+clone_file() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+
+# Lima 2.3 calls the VM's system disk "disk"; older versions called it "diffdisk".
+# The sealed copy is always diffdisk.sealed.
+sys_disk() {
+  if [[ -f "$1/disk" ]]; then echo "$1/disk"
+  elif [[ -f "$1/diffdisk" ]]; then echo "$1/diffdisk"
+  fi
+}
+
+seal_vm() {
+  local dir disk; dir=$(vm_dir)
+  [[ -n "$dir" ]] && disk=$(sys_disk "$dir")
+  [[ -n "${disk:-}" ]] || die "can't find the VM's disk to seal"
+  echo "Sealing the VM's system disk…"
+  limactl stop "$VM" >/dev/null 2>&1 || true
+  rm -f "$dir/diffdisk.sealing"
+  clone_file "$disk" "$dir/diffdisk.sealing" || die "couldn't seal the VM's disk"
+  mv -f "$dir/diffdisk.sealing" "$dir/diffdisk.sealed"
+  date +%s > "$dir/sealed-at"
+  rm -f "$REVERT_FAILED"
+  limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after sealing"
+}
+
+# Jobs still downloading or scanning would be killed by a restore.
+vm_busy() {
+  guest --json items 2>/dev/null | grep -Eq '"status": *"(queued|downloading|scanning)"'
+}
+
+# Put the sealed system disk back. Fails closed: if it can't, REVERT_FAILED stops
+# every later download until a restore or a rebuild succeeds.
+revert_vm() {
+  local dir disk; dir=$(vm_dir)
+  [[ -n "$dir" ]] && disk=$(sys_disk "$dir")
+  if [[ -z "$dir" || -z "${disk:-}" || ! -f "$dir/diffdisk.sealed" ]]; then
+    mkdir -p "$CONF_DIR"; touch "$REVERT_FAILED"
+    die "the VM has no sealed system disk to go back to. Run: safetorrent rebuild"
+  fi
+  echo "Restoring the VM's sealed system disk…"
+  touch "$REVERT_FAILED"   # cleared only once the restore has fully worked
+  limactl stop "$VM" >/dev/null 2>&1 || true
+  [[ "$(vm_status)" == Stopped ]] || die "couldn't stop the VM to restore it; downloads stay blocked"
+  rm -f "$dir/diffdisk.restoring"
+  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && mv -f "$dir/diffdisk.restoring" "$disk"; } \
+     || [[ "$(wc -c < "$disk")" != "$(wc -c < "$dir/diffdisk.sealed")" ]]; then
+    die "couldn't restore the VM's sealed disk; downloads stay blocked until it works (safetorrent reset) or the VM is rebuilt"
+  fi
+  limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after restoring it; downloads stay blocked"
+  rm -f "$REVERT_FAILED"
+}
+
+# Before a download: refuse after a failed restore, then start from the sealed disk
+# unless another job is still running (one job at a time on the system disk).
+fresh_vm_for_job() {
+  [[ ! -e "$REVERT_FAILED" ]] || die "the last restore of the VM's sealed disk failed, so downloads are blocked. Retry: safetorrent reset (or safetorrent rebuild)"
+  if vm_busy; then
+    die "another download is still running. Jobs now run one at a time, so each starts from a clean VM; try again when it's done"
+  fi
+  revert_vm
+}
+
 cmd_rebuild() {
   local yes="" answer
   [[ "${1:-}" == --yes ]] && yes=1
@@ -99,11 +180,24 @@ cmd_rebuild() {
     [[ "$answer" == rebuild ]] || die "not rebuilt"
   fi
   if [[ -n "$(vm_status)" ]]; then limactl delete --force "$VM"; fi
+  limactl disk delete --force "$QDISK" >/dev/null 2>&1 || true
+  rm -f "$REVERT_FAILED"
   cmd_setup
+}
+
+# Lima 2.3.0 added networkOpts.hostLoopback; without it the VM can reach every service
+# on the Mac's loopback, including the app on 127.0.0.1:8765.
+lima_new_enough() {
+  local v major minor
+  v=$(limactl --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  [[ -n "$v" ]] || return 1
+  IFS=. read -r major minor _ <<< "$v"
+  (( major > 2 || (major == 2 && minor >= 3) ))
 }
 
 ensure_vm() {
   command -v limactl >/dev/null || die "Lima isn't installed. Run: safetorrent setup"
+  lima_new_enough || die "Lima 2.3.0 or later is needed to keep the VM away from your Mac's services. Run: brew upgrade lima"
   case "$(vm_status)" in
     Running) ;;
     Stopped) echo "Starting the safetorrent VM…"; limactl start "$VM" >/dev/null 2>&1 ;;
@@ -116,7 +210,8 @@ push() {
   local stage
   stage=$(mktemp -d)
   cp "$ROOT/vm/st-guest.py" "$stage/"
-  [[ -f "$CONF" ]] && cp "$CONF" "$stage/config"
+  # K-1: the API keys stay on the Mac; the VM gets the config without them.
+  [[ -f "$CONF" ]] && { grep -vE '^[[:space:]]*(export[[:space:]]+)?(VT_API_KEY|ANTHROPIC_API_KEY)[[:space:]]*=' "$CONF" > "$stage/config" || true; }
   if [[ -f "$CONF_DIR/wg0.conf" ]]; then cp "$CONF_DIR/wg0.conf" "$stage/"; else touch "$stage/no-vpn-config"; fi
   for extra in "$@"; do cp "$extra" "$stage/"; done
   limactl copy "$stage"/* "$VM:st-in/" >/dev/null
@@ -132,6 +227,20 @@ guest() {
       sudo install -D -m 755 st-in/st-guest.py /opt/safetorrent/st-guest.py && rm st-in/st-guest.py
     fi
     exec sudo python3 /opt/safetorrent/st-guest.py "$@"' st-guest "$@"
+}
+
+# K-1: lookups that need an API key. The VM says which hashes to look up and builds the
+# AI review request; the Mac makes the calls (host/lookups.py checks what the VM asked
+# for) and hands back the answers, which the VM folds into the verdict.
+lookups() {
+  local rid=$1 req ans ai
+  req=$(guest lookups "$rid") || return 1
+  ans=$(VT_API_KEY="$VT_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" vt <<< "$req") || return 1
+  ai=$(guest apply-lookups "$rid" --stage=vt <<< "$ans") || return 1
+  [[ "$ai" == "{}" ]] && return 0
+  echo "AI review of $rid…" >&2
+  ans=$(ANTHROPIC_API_KEY="$AI_KEY" /usr/bin/python3 -I "$ROOT/host/lookups.py" ai <<< "$ai") || return 1
+  guest apply-lookups "$rid" --stage=ai <<< "$ans" >/dev/null
 }
 
 # Swap in a new WireGuard file; roll back if Proton doesn't accept it.
@@ -196,18 +305,49 @@ safe_name() {
   [[ -n "$1" && ${#1} -le 255 && "$1" != */* && "$1" != .* && "$1" != *[[:cntrl:]]* ]]
 }
 
+# S-3: a download is copied no sooner than a day after the Mac first saw its scan, and
+# only after fresh definitions and a rescan give the same verdict. Recorded on the Mac
+# (the VM's own hold_until is only informational): "<first seen epoch> <verdict>".
+HOLD_SECONDS=86400
+HOLD_DIR="$CONF_DIR/holds"
+
+record_hold() {
+  local rid=$1 verdict=$2
+  mkdir -p "$HOLD_DIR"; chmod 700 "$HOLD_DIR"
+  [[ -s "$HOLD_DIR/$rid" ]] || printf '%s %s\n' "$(date +%s)" "$verdict" > "$HOLD_DIR/$rid"
+}
+
+# Prints the epoch the hold ends; fails if the record is unreadable.
+hold_ends() {
+  local first _v
+  read -r first _v < "$HOLD_DIR/$1" 2>/dev/null || return 1
+  [[ "$first" =~ ^[0-9]+$ ]] || return 1
+  echo $(( first + HOLD_SECONDS ))
+}
+
+hold_verdict() { local _f v; read -r _f v < "$HOLD_DIR/$1" 2>/dev/null; echo "$v"; }
+
+when() { date -r "$1" '+%a %H:%M' 2>/dev/null || date -d "@$1" '+%a %H:%M'; }
+
 release() {
-  local id=$1 force="" again="" info rid status verdict auto name _at
+  local id=$1 force="" again="" no_wait="" program="" info rid status verdict auto name _at
   shift
   for opt in "$@"; do
     case "$opt" in
       --force) force=1 ;;
       --again) again=1 ;;
+      --no-wait) no_wait=1 ;;
+      --program) program=1 ;;
       *) die "unknown option $opt" ;;
     esac
   done
   info=$(guest release-info "$id") || exit 1
   IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
+  if [[ "$status" == scanned && "$rid" =~ ^[0-9a-f]{6,40}$ && "$rid" == "$id"* && ! -s "$HOLD_DIR/$rid" ]]; then
+    lookups "$rid" || die "the VirusTotal/AI lookups for $rid didn't finish; it stays in quarantine"
+    info=$(guest release-info "$id") || exit 1
+    IFS=$'\t' read -r rid status verdict auto name _at <<< "$info"
+  fi
   # The VM is untrusted: a compromised one could send ../ in name or rid and write
   # anywhere in your home folder. Check every field before it goes into a Mac path.
   [[ "$rid" =~ ^[0-9a-f]{6,40}$ && "$rid" == "$id"* ]] || die "the VM returned an invalid id; not copying anything"
@@ -222,17 +362,38 @@ release() {
     released) [[ -n "$again" ]] || die "$rid is already on your Mac. To copy it again: safetorrent release $rid --again" ;;
     *) die "$rid hasn't finished downloading and scanning (status: $status)" ;;
   esac
+  # Only CLEAN copies without --force. A WARNING is something a check couldn't rule out.
   case "$verdict" in
-    CLEAN|WARNING) ;;
+    CLEAN) ;;
+    WARNING) [[ -n "$force" ]] || die "$rid has warnings (see: safetorrent report $rid); it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     UNSCANNED) [[ -n "$force" ]] || die "parts of $rid couldn't be virus-scanned; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     UNVOUCHED) [[ -n "$force" ]] || die "$rid has programs no antivirus has a verdict on (new malware looks just like this); it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
     *) [[ -n "$force" ]] || die "$rid was $verdict; it stays in quarantine. (Override: safetorrent release $rid --force)" ;;
   esac
 
-  [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents), not: $DOWNLOAD_DIR"
+  # S-3: the day-long hold, then fresh definitions and a rescan that must agree.
+  if [[ "$status" == scanned ]]; then
+    record_hold "$rid" "$verdict"
+    local ends; ends=$(hold_ends "$rid") || die "the hold record for $rid is damaged; delete $HOLD_DIR/$rid to start the hold again"
+    if (( $(date +%s) < ends )) && [[ -z "$no_wait" ]]; then
+      die "$rid is held until $(when "$ends") (a day after its scan), then rescanned with fresh definitions before it's copied. (Skip the wait: safetorrent release $rid --no-wait)"
+    fi
+    echo "Updating virus definitions and scanning $rid again before copying…"
+    guest refresh-defs || die "couldn't update the virus definitions; $rid stays in quarantine"
+    guest rescan "$rid" >/dev/null || die "the rescan of $rid didn't finish; it stays in quarantine"
+    lookups "$rid" || die "the VirusTotal/AI lookups for $rid didn't finish; it stays in quarantine"
+    info=$(guest release-info "$id") || exit 1
+    local again_verdict; IFS=$'\t' read -r _ _ again_verdict _ _ _ <<< "$info"
+    if [[ "$again_verdict" != "$(hold_verdict "$rid")" ]]; then
+      die "the rescan with fresh definitions changed $rid's result from $(hold_verdict "$rid") to $again_verdict; not copying anything. See: safetorrent report $rid"
+    fi
+  fi
+
+  [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents.noindex), not: $DOWNLOAD_DIR"
   if [[ "$DOWNLOAD_DIR" =~ ^/Volumes/([^/]+) ]] && [[ ! -d "/Volumes/${BASH_REMATCH[1]}" ]]; then
     die "the drive ${BASH_REMATCH[1]} isn't connected, so $DOWNLOAD_DIR isn't available. Connect it, or change DOWNLOAD_DIR; $rid stays in quarantine."
   fi
+  [[ "$DOWNLOAD_DIR" == *.noindex ]] || warn "DOWNLOAD_DIR doesn't end in .noindex, so Spotlight will open and index what's released there. Rename it, e.g. ${DOWNLOAD_DIR%/}.noindex"
   mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || die "can't create $DOWNLOAD_DIR; $rid stays in quarantine."
   # .noindex: Spotlight doesn't open files in here while they're still being checked.
   local lock="$DOWNLOAD_DIR/.release-$rid.lock" tmp="$DOWNLOAD_DIR/.incoming-$rid.noindex"
@@ -272,6 +433,20 @@ release() {
   elif [[ -n "$held" ]]; then
     printf '%s\n' "$held"
   fi
+  # After the Mac's own check (which still reports any program a lying VM let through):
+  # programs never leave through a normal release (D-1): found by content as well as
+  # name, they're dropped from the copy and stay in the VM. Everything left loses its
+  # execute bit. With --program, everything is copied, but only a Mach-O file or app
+  # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
+  local mode=hold prc=0
+  [[ -n "$program" ]] && mode=program
+  /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" \
+    /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
+  if (( prc == 3 )); then
+    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
+  elif (( prc != 0 )); then
+    die "couldn't check $rid for programs; not copying anything"
+  fi
   # And the verdict still stands: a rescan may have finished while this was copying.
   [[ "$(guest release-info "$id")" == "$info" ]] || die "the scan result changed while copying; not copying anything. Check it with: safetorrent report $rid"
 
@@ -304,6 +479,23 @@ release() {
   guest mark-released "$rid" "$dest"
   rm -rf "$tmp" "$manifest" "$lock"; trap - EXIT
   printf '\033[32mReleased:\033[0m %s\n' "$dest"
+  # The job's files are out: put the system disk back now (the next get does it anyway).
+  if ! vm_busy; then
+    ( revert_vm ) || warn "Couldn't restore the VM's sealed disk; the next download will refuse until it works (safetorrent reset)."
+  fi
+}
+
+# The download gates, decided here rather than by the VM agent: a VM something took over
+# could report itself healthy. `guest vpn` brings the tunnel and firewall up first;
+# gates.py then checks them with raw commands, runs the leak test against this Mac's own
+# public IP, and checks Lima's version and the VM's isolation settings.
+cmd_gate() {
+  ensure_vm
+  fresh_vm_for_job
+  push
+  guest vpn >/dev/null 2>&1 || true
+  echo "Checking the safety gates on your Mac…"
+  /usr/bin/python3 -I "$ROOT/host/gates.py" || die "downloads are blocked until the problems above are fixed"
 }
 
 cmd_get() {
@@ -319,7 +511,7 @@ cmd_get() {
     shift
   done
   [[ -n "$src" ]] || die 'usage: safetorrent get "<magnet link>" | file.torrent'
-  ensure_vm
+  cmd_gate
 
   local tmp; tmp=$(mktemp -d)
   if [[ "$src" == magnet:* ]]; then
@@ -340,11 +532,19 @@ cmd_get() {
   info=$(guest release-info "$id")
   IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
   [[ "$status" == scanned ]] || exit 0
+  lookups "$id" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $id"
+  info=$(guest release-info "$id")
+  IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
+  guest report "$id" | sed -n '/^Scan result/,$p'
+  echo
   echo
   if [[ "$verdict" == CLEAN && "$auto" == auto ]]; then
-    release "$id"
-  elif [[ "$verdict" == CLEAN || "$verdict" == WARNING ]]; then
-    echo "Kept in quarantine. When you're happy with the warnings above: safetorrent release $id"
+    record_hold "$id" "$verdict"
+    echo "Clean. It's held until $(when "$(hold_ends "$id")"), then rescanned with fresh definitions and copied by: safetorrent release $id"
+  elif [[ "$verdict" == CLEAN ]]; then
+    echo "Kept in quarantine (--no-release). To copy it: safetorrent release $id"
+  elif [[ "$verdict" == WARNING ]]; then
+    warn "Kept in quarantine because of the warnings above. To copy it anyway: safetorrent release $id --force"
   elif [[ "$verdict" == UNSCANNED ]]; then
     warn "Kept in quarantine: parts of it couldn't be virus-scanned. To copy it anyway: safetorrent release $id --force"
   elif [[ "$verdict" == UNVOUCHED ]]; then
@@ -361,6 +561,7 @@ cmd_setup() {
     bold "Installing Lima (the VM manager)…"
     brew install lima
   fi
+  lima_new_enough || die "Lima 2.3.0 or later is needed. Run: brew upgrade lima"
 
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
   if [[ ! -f "$CONF" ]]; then
@@ -370,6 +571,9 @@ cmd_setup() {
 
   case "$(vm_status)" in
     "") bold "Creating the VM (first run downloads Ubuntu + virus definitions, ~5 min)…"
+        # `limactl disk list NAME` exits 0 even when NAME doesn't exist, so match the JSON.
+        limactl disk list --json 2>/dev/null | grep -q "\"name\":\"$QDISK\"" \
+          || limactl disk create "$QDISK" --size 80GiB >/dev/null
         limactl create --name="$VM" --tty=false "$ROOT/vm/safetorrent.yaml"
         limactl start "$VM" ;;
     Stopped) limactl start "$VM" ;;
@@ -385,7 +589,10 @@ cmd_setup() {
   fi
   push
   bold "Checking the VM…"
-  guest doctor
+  guest doctor || true
+  bold "Installing the scanning tools and rules, then sealing the VM…"
+  guest update || true
+  seal_vm
   bold "Ready. Try: safetorrent get \"magnet:?xt=…\""
 }
 
@@ -402,24 +609,42 @@ main() {
     report|resume|rescan|purge)
       [[ $# -ge 1 ]] || die "usage: safetorrent $cmd <id>"
       ensure_vm
+      if [[ "$cmd" == resume ]]; then cmd_gate; fi
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then push; fi
       guest "$cmd" "$1"
       if [[ "$cmd" == resume || "$cmd" == rescan ]]; then
         local info status verdict auto
         info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
-        if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then echo; release "$1"; fi
+        if [[ "$status" == scanned ]]; then
+          lookups "$1" || die "the VirusTotal/AI lookups didn't finish. Try again with: safetorrent rescan $1"
+          info=$(guest release-info "$1"); IFS=$'\t' read -r _ status verdict auto _ <<< "$info"
+          guest report "$1" | sed -n '/^Scan result/,$p'
+        fi
+        if [[ "$status" == scanned && "$verdict" == CLEAN && "$auto" == auto ]]; then
+          record_hold "$1" "$verdict"; echo "Clean. Copy it after the hold with: safetorrent release $1"
+        fi
       fi ;;
+    lookups) [[ $# -ge 1 ]] || die "usage: safetorrent lookups <id>"
+             ensure_vm; lookups "$1" || die "the VirusTotal/AI lookups for $1 didn't finish" ;;
     doctor)
       if [[ -x /usr/bin/sandbox-exec ]]; then echo "  ✓ Mac: copies out of the VM are unpacked in a sandbox"
       else warn "  ✖ Mac: sandbox-exec is missing, so nothing can be copied out of the VM"; fi
       ensure_vm; push; guest doctor; vm_age_note ;;
     vpn) ensure_vm; push; guest "$cmd" ;;
-    update|health)
+    update)
+      # From the sealed disk, so nothing a download left behind gets sealed in.
+      ensure_vm; fresh_vm_for_job; push
+      guest update || die "the update didn't finish; the VM wasn't re-sealed"
+      seal_vm
+      vm_age_note ;;
+    reset) ensure_vm; fresh_vm_for_job; echo "The VM is back to its sealed system disk." ;;
+    health)
       ensure_vm; push
       local rc=0
       guest "$cmd" || rc=$?
       vm_age_note
       exit "$rc" ;;
+    gate) cmd_gate ;;
     rebuild) cmd_rebuild "$@" ;;
     vpn-import) cmd_vpn_import "$@" ;;
     stop-download|pause) ensure_vm; guest stop "${1:?usage: safetorrent $cmd <id>}" ;;

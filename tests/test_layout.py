@@ -12,11 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_rules import bencode, st
+from test_rules import agent_step, bencode, st
 
 
 def ok(cmd, **kw):
-    return subprocess.CompletedProcess(cmd, 0, "", "")
+    step = agent_step(cmd)
+    return step if step is not None else subprocess.CompletedProcess(cmd, 0, "", "")
 
 
 class Base(unittest.TestCase):
@@ -48,6 +49,75 @@ class Precheck(Base):
         self.chown.assert_not_called()
         self.assertEqual(d.stat().st_mode & 0o022, 0)  # nobody else can add, rename or replace entries
         self.assertIn(["install", "-d", "-o", "torrent", "-g", "torrent", str(d / "files")], self.commands())
+
+
+class ParsingRunsAsTheTorrentUser(Base):
+    """V-2: root never parses torrent data or file contents; each parser runs in a unit as `torrent`."""
+
+    def units(self, kind):
+        return [c for c in self.commands() if c[0] == "systemd-run" and kind in c]
+
+    def test_torrent_file_is_parsed_as_torrent_user(self):
+        info = {"name": "Film", "piece length": 16384, "pieces": b"x" * 20, "length": 900 * 1024**2}
+        src = self.tmp / "src.torrent"
+        src.write_bytes(bencode({"info": info}))
+        meta, _info, _ = st.precheck(src, dict(st.DEFAULTS), None, None, True)
+        parse = self.units("parse-torrent")
+        self.assertEqual(len(parse), 1)
+        self.assertIn("User=torrent", parse[0])
+        self.assertIn("IPAddressDeny=any", parse[0])
+        self.assertEqual(meta["name"], "Film")
+        self.assertEqual(meta["category"], st.detect_category([("Film", 900 * 1024**2)], "Film"))
+
+    def test_file_heads_are_read_as_torrent_user(self):
+        d = self.quarantine / "abcdef0123"
+        (d / "files" / "Show").mkdir(parents=True)
+        (d / "files" / "Show" / "ep1.mkv").write_bytes(b"MZ\x90\x00 really a program")
+        out = st.inspect_unprivileged(d / "files", "media", "Show", d.name)
+        inspect = self.units("inspect")
+        self.assertEqual(len(inspect), 1)
+        self.assertIn("User=torrent", inspect[0])
+        self.assertTrue(any("Windows program" in f["msg"] for f in out))
+
+    def test_broken_parser_answer_fails_closed(self):
+        self.run.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, '{"findings": "nope"}', "")
+        d = self.quarantine / "abcdef0123"
+        (d / "files").mkdir(parents=True)
+        (d / "files" / "a.mkv").write_bytes(b"x")
+        out = st.inspect_unprivileged(d / "files", "media", "a", d.name)
+        self.assertEqual(st.max_level(out), st.DANGER)
+        self.assertTrue(out[0].get("unscanned"))
+
+
+class ParserAnswersAreChecked(unittest.TestCase):
+    GOOD = {"name": "x", "infohash": "a" * 40, "category": "media", "private": False,
+            "files": [["x/a.mkv", 5]], "total": 5}
+
+    def test_good_torrent_answer(self):
+        self.assertEqual(st.checked_torrent(dict(self.GOOD))["files"], [("x/a.mkv", 5)])
+
+    def test_bad_torrent_answers(self):
+        for bad in ({"infohash": "../../etc"}, {"infohash": "A" * 40}, {"total": 6}, {"files": [["a", -1]]},
+                    {"files": [["a", True]]}, {"category": "evil"}, {"name": 5}, {"private": "no"}):
+            with self.subTest(bad):
+                with self.assertRaises(ValueError):
+                    st.checked_torrent({**self.GOOD, **bad})
+
+    def test_bad_findings(self):
+        good = {"level": 1, "path": "a", "msg": "m"}
+        self.assertEqual(st.checked_findings([good, {**good, "unscanned": True}]), [good, {**good, "unscanned": True}])
+        for bad in ([{**good, "level": 9}], [{**good, "level": True}], [{**good, "extra": 1}],
+                    [{**good, "unvouched": False}], [{**good, "msg": None}], "x", [1]):
+            with self.subTest(bad):
+                with self.assertRaises(ValueError):
+                    st.checked_findings(bad)
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to show the refusal")
+    def test_parsing_steps_refuse_to_run_as_root(self):
+        res = subprocess.run(["python3", "-I", str(st.AGENT), "inspect", "--root=/nonexistent", "--category=media"],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("never run as root", res.stdout)
 
 
 class MagnetMetadata(Base):
