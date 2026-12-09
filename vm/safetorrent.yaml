@@ -21,7 +21,8 @@ networkOpts:
 mounts: []
 # Downloads live on their own disk (created by `safetorrent setup`), so the system disk
 # can be restored to its sealed copy after every job without losing what's held in
-# quarantine. Lima formats it (ext4, label lima-stq); the provision script mounts it
+# quarantine. The provision script formats it on first boot (ext4, label lima-stq; Lima's
+# own formatting is skipped in plain mode) and mounts it
 # noexec,nosuid,nodev at /srv/quarantine.
 additionalDisks:
 - name: stq
@@ -56,6 +57,23 @@ provision:
     install -d -m 755 /srv/quarantine
     if ! mountpoint -q /srv/quarantine; then
       dev=$(blkid -L lima-stq || true)
+      if [ -z "$dev" ]; then
+        # plain mode skips Lima's boot script that formats additionalDisks, so on the
+        # first boot the disk is blank. Format it only if exactly one whole disk is
+        # blank: not the root disk, no partitions, no filesystem or partition table.
+        root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+        blank=()
+        for d in $(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+          [ "$d" = "$root" ] && continue
+          [ "$(lsblk -no NAME "/dev/$d" | wc -l)" -eq 1 ] || continue
+          [ -z "$(wipefs -n "/dev/$d")" ] || continue
+          blank+=("/dev/$d")
+        done
+        if [ "${#blank[@]}" -eq 1 ]; then
+          mkfs.ext4 -q -L lima-stq "${blank[0]}"
+          dev=${blank[0]}
+        fi
+      fi
       [ -n "$dev" ] || { echo >&2 "the quarantine disk (label lima-stq) is missing"; exit 1; }
       mount -o noexec,nosuid,nodev "$dev" /srv/quarantine
     fi
