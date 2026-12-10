@@ -8,6 +8,26 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 CONF_DIR="$HOME/.config/safetorrent"
 CONF="$CONF_DIR/config"
 
+# macOS, or Windows through WSL (Ubuntu). On Windows the VM runs as its own Linux user,
+# safetorrent-vm, behind a host firewall (see host/wsl/): host/wsl/limactl stands in
+# for limactl, so it goes first on PATH for this script, gates.py and the app.
+case "$(uname -s)" in
+  Darwin) HOST_OS=mac ;;
+  Linux)
+    if [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+      HOST_OS=wsl
+    else
+      HOST_OS=linux
+    fi ;;
+  *) HOST_OS=other ;;
+esac
+VM_USER=safetorrent-vm
+if [[ "$HOST_OS" == wsl ]]; then
+  PATH="$ROOT/host/wsl:$PATH"
+  export PATH
+fi
+export SAFETORRENT_HOST_OS=$HOST_OS
+
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -50,8 +70,17 @@ safetorrent: quarantine, scan, then release torrents
 EOF
 }
 
+# Your Windows Downloads folder, as a WSL path (empty if Windows can't be asked).
+windows_downloads() {
+  local profile
+  profile=$(cd /mnt/c 2>/dev/null && cmd.exe /d /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r') || return 0
+  [[ "$profile" == [A-Za-z]:\\* ]] || return 0
+  printf '%s/Downloads/SafeTorrents' "$(wslpath -u "$profile")"
+}
+
 load_config() {
   DOWNLOAD_DIR="$HOME/Downloads/SafeTorrents.noindex"
+  if [[ "$HOST_OS" == wsl ]]; then DOWNLOAD_DIR=""; fi   # set below, or found when releasing
   USE_VPN=yes
   VT_KEY="" AI_KEY=""
   if [[ -f "$CONF" ]]; then
@@ -85,8 +114,19 @@ VM_MAX_AGE_DAYS=30
 vm_age_days() {
   local dir born
   dir=$(limactl list --format '{{.Dir}}' "$VM" 2>/dev/null) && [[ -n "$dir" ]] || return 1
-  born=$(stat -f %B "$dir/lima.yaml" 2>/dev/null) && [[ "$born" =~ ^[0-9]+$ ]] || return 1
+  born=$(file_born "$dir/lima.yaml") && [[ "$born" =~ ^[0-9]+$ ]] || return 1
   echo $(( ($(date +%s) - born) / 86400 ))
+}
+
+# File times, BSD (macOS) or GNU (Linux) stat. Birth falls back to the change time
+# where the file system doesn't record it.
+file_born() {
+  if [[ "$HOST_OS" == mac ]]; then stat -f %B "$1" 2>/dev/null; return; fi
+  local t; t=$(stat -c %W "$1" 2>/dev/null) || return 1
+  if [[ "$t" == 0 || "$t" == - ]]; then stat -c %Y "$1" 2>/dev/null; else echo "$t"; fi
+}
+file_mtime() {
+  if [[ "$HOST_OS" == mac ]]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi
 }
 
 vm_age_note() {
@@ -103,13 +143,23 @@ vm_age_note() {
 # The VM's system disk is restored to a sealed copy after every job, so anything a
 # download did to the system (as root or not) is gone before the next one. Downloads
 # live on a separate disk (QDISK, mounted noexec at /srv/quarantine), which is kept.
-# The sealed copy sits next to Lima's own disk and is an APFS clone, so it's instant.
+# The sealed copy sits next to Lima's own disk and is an APFS clone, so it's instant
+# on a Mac. On Windows it's a plain copy (a few GB, some seconds), made as the VM's
+# own user, who owns those files.
 QDISK=stq
 REVERT_FAILED="$CONF_DIR/revert-failed"
 
 vm_dir() { limactl list --format '{{.Dir}}' "$VM" 2>/dev/null; }
 
-clone_file() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+# File operations on the VM's own folder: as safetorrent-vm on Windows.
+vmfs() {
+  if [[ "$HOST_OS" == wsl ]]; then (cd / && sudo -n -u "$VM_USER" -H -- "$@"); else "$@"; fi
+}
+
+clone_file() {
+  if [[ "$HOST_OS" == mac ]]; then cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"
+  else vmfs cp --reflink=auto --sparse=always "$1" "$2"; fi
+}
 
 # Lima 2.3 calls the VM's system disk "disk"; older versions called it "diffdisk".
 # The sealed copy is always diffdisk.sealed.
@@ -125,10 +175,10 @@ seal_vm() {
   [[ -n "${disk:-}" ]] || die "can't find the VM's disk to seal"
   echo "Sealing the VM's system disk…"
   limactl stop "$VM" >/dev/null 2>&1 || true
-  rm -f "$dir/diffdisk.sealing"
+  vmfs rm -f "$dir/diffdisk.sealing"
   clone_file "$disk" "$dir/diffdisk.sealing" || die "couldn't seal the VM's disk"
-  mv -f "$dir/diffdisk.sealing" "$dir/diffdisk.sealed"
-  date +%s > "$dir/sealed-at"
+  vmfs mv -f "$dir/diffdisk.sealing" "$dir/diffdisk.sealed"
+  date +%s | vmfs tee "$dir/sealed-at" >/dev/null
   rm -f "$REVERT_FAILED"
   limactl start "$VM" >/dev/null 2>&1 || die "the VM didn't start after sealing"
 }
@@ -151,8 +201,8 @@ revert_vm() {
   touch "$REVERT_FAILED"   # cleared only once the restore has fully worked
   limactl stop "$VM" >/dev/null 2>&1 || true
   [[ "$(vm_status)" == Stopped ]] || die "couldn't stop the VM to restore it; downloads stay blocked"
-  rm -f "$dir/diffdisk.restoring"
-  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && mv -f "$dir/diffdisk.restoring" "$disk"; } \
+  vmfs rm -f "$dir/diffdisk.restoring"
+  if ! { clone_file "$dir/diffdisk.sealed" "$dir/diffdisk.restoring" && vmfs mv -f "$dir/diffdisk.restoring" "$disk"; } \
      || [[ "$(wc -c < "$disk")" != "$(wc -c < "$dir/diffdisk.sealed")" ]]; then
     die "couldn't restore the VM's sealed disk; downloads stay blocked until it works (safetorrent reset) or the VM is rebuilt"
   fi
@@ -203,7 +253,7 @@ lima_new_enough() {
 
 ensure_vm() {
   command -v limactl >/dev/null || die "Lima isn't installed. Run: safetorrent setup"
-  lima_new_enough || die "Lima 2.3.0 or later is needed to keep the VM away from your Mac's services. Run: brew upgrade lima"
+  lima_new_enough || die "Lima 2.3.0 or later is needed to keep the VM away from your computer's services. Run: safetorrent setup"
   case "$(vm_status)" in
     Running) ;;
     Stopped) echo "Starting the safetorrent VM…"; limactl start "$VM" >/dev/null 2>&1 ;;
@@ -256,7 +306,11 @@ term_safe() { /usr/bin/python3 -I "$ROOT/host/term_safe.py"; }
 guest() {
   local vm_cmd=(limactl shell --workdir / "$VM" -- sh -c "$GUEST_SCRIPT" st-guest "$@")
   if [[ -t 1 && -t 0 ]]; then
-    script -q /dev/null "${vm_cmd[@]}" | term_safe
+    if [[ "$HOST_OS" == mac ]]; then
+      script -q /dev/null "${vm_cmd[@]}" | term_safe
+    else   # util-linux script takes the command as one string
+      script -qefc "$(printf '%q ' "${vm_cmd[@]}")" /dev/null | term_safe
+    fi
   elif [[ -t 1 ]]; then
     "${vm_cmd[@]}" 2>&1 | term_safe
   elif [[ -t 2 ]]; then
@@ -336,7 +390,7 @@ take_lock() {
   pid=$(cat "$lock/pid" 2>/dev/null || true)
   if [[ -n "$pid" ]]; then
     kill -0 "$pid" 2>/dev/null && return 1
-  elif (( $(date +%s) - $(stat -f %m "$lock" 2>/dev/null || echo 0) < 30 )); then
+  elif (( $(date +%s) - $(file_mtime "$lock" || echo 0) < 30 )); then
     return 1   # just taken; its pid isn't written yet
   fi
   rm -rf "$lock"
@@ -376,13 +430,70 @@ hold_verdict() { local _f v; read -r _f v < "$HOLD_DIR/$1" 2>/dev/null; echo "$v
 
 when() { date -r "$1" '+%a %H:%M' 2>/dev/null || date -d "@$1" '+%a %H:%M'; }
 
-# Run "$@" under host/receive.sb, writing only inside the staging folder $1 (a real path).
+# Run "$@" in a sandbox that can write only inside the staging folder $1 (a real path)
+# and has no network: host/receive.sb on a Mac, bubblewrap on Windows (WSL). The WSL
+# one also hides Windows interop (/run/WSL and its environment), so nothing in it can
+# start a Windows program, which would run outside any sandbox.
 sandboxed() {
   local stage=$1 tmpdir dev; shift
+  if [[ "$HOST_OS" == wsl ]]; then
+    command -v bwrap >/dev/null || die "bubblewrap is missing, so nothing can be copied out of the VM safely. Run: safetorrent setup"
+    bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$stage" "$stage" \
+      --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
+      --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 --setenv SAFETORRENT_HOST_OS wsl "$@"
+    return
+  fi
   tmpdir=$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P) || die "can't find your temp folder"
   dev=$(cd "$(xcode-select -p 2>/dev/null || echo /Library/Developer/CommandLineTools)" && pwd -P) \
     || die "macOS's developer tools (which provide /usr/bin/python3) aren't installed: xcode-select --install"
   /usr/bin/sandbox-exec -f "$ROOT/host/receive.sb" -D STAGE="$stage" -D TMP="$tmpdir" -D DEVELOPER="$dev" "$@"
+}
+
+# Programs never leave through a normal release: found by content as well as name,
+# they're dropped from the copy and stay in the VM. Everything left loses its execute
+# bit. With --program, everything is copied, but only a Mach-O file or app that
+# Apple's codesign and Gatekeeper both accept keeps its execute bit. Uses release()'s
+# locals (stage, program, rid).
+hold_programs() {
+  local mode=hold prc=0
+  [[ -n "$program" ]] && mode=program
+  sandboxed "$stage" /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
+  if (( prc == 3 )); then
+    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
+  elif (( prc != 0 )); then
+    die "couldn't check $rid for programs; not copying anything"
+  fi
+}
+
+# Windows' Mark of the Web: a Zone.Identifier stream saying ZoneId=3 (internet) on
+# every file, the flag a browser download gets. SmartScreen then checks programs before
+# they run and Office opens documents in Protected View. Also marks everything "not
+# content indexed", so Windows Search doesn't open and index it (the .noindex of a
+# Mac). WSL can't write NTFS streams itself, so Windows PowerShell does it; the folder
+# reaches it in an environment variable, never inside the script. Every file is read
+# back; fails if any lacks the mark.
+# shellcheck disable=SC2016  # PowerShell expands these
+MOTW_PS='$ErrorActionPreference = "Stop"
+$root = $env:ST_MARK_ROOT
+$mark = "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=about:safetorrent`r`n"
+$items = @(Get-Item -LiteralPath $root -Force) + @(Get-ChildItem -LiteralPath $root -Recurse -Force)
+foreach ($i in $items) {
+  $i.Attributes = $i.Attributes -bor [IO.FileAttributes]::NotContentIndexed
+  if (-not $i.PSIsContainer) {
+    Set-Content -LiteralPath $i.FullName -Stream Zone.Identifier -Value $mark -Encoding Ascii
+    $z = Get-Content -LiteralPath $i.FullName -Stream Zone.Identifier -Raw
+    if ($z -notmatch "ZoneId=3") { exit 3 }
+  }
+}
+exit 0'
+
+mark_from_internet() {
+  local win enc
+  win=$(wslpath -w "$1") || return 1
+  enc=$(printf '%s' "$MOTW_PS" | iconv -f UTF-8 -t UTF-16LE | base64 -w0) || return 1
+  (cd /mnt/c 2>/dev/null || true
+   ST_MARK_ROOT="$win" WSLENV="ST_MARK_ROOT${WSLENV:+:$WSLENV}" \
+     powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$enc" </dev/null >/dev/null)
 }
 
 release() {
@@ -428,9 +539,21 @@ release() {
   esac
 
   # Where it goes, checked before the slow part: no rescan for a drive that isn't plugged in.
+  if [[ "$HOST_OS" == wsl && -z "$DOWNLOAD_DIR" ]]; then
+    DOWNLOAD_DIR=$(windows_downloads)
+    [[ -n "$DOWNLOAD_DIR" ]] || die "set DOWNLOAD_DIR in $CONF (like /mnt/e/SafeTorrents for drive E:); $rid stays in quarantine."
+  fi
   [[ "$DOWNLOAD_DIR" == /* ]] || die "DOWNLOAD_DIR must be a full path (like ~/Downloads/SafeTorrents.noindex), not: $DOWNLOAD_DIR"
   if [[ "$DOWNLOAD_DIR" =~ ^/Volumes/([^/]+) ]] && [[ ! -d "/Volumes/${BASH_REMATCH[1]}" ]]; then
     die "the drive ${BASH_REMATCH[1]} isn't connected, so $DOWNLOAD_DIR isn't available. Connect it, or change DOWNLOAD_DIR; $rid stays in quarantine."
+  fi
+  if [[ "$HOST_OS" == wsl ]]; then
+    # Released files must land on a Windows drive (/mnt/<letter>), where Windows can
+    # mark them as downloaded from the internet. A drive plugged in after WSL started
+    # isn't mounted until you mount it.
+    [[ "$DOWNLOAD_DIR" =~ ^/mnt/([a-z])(/|$) ]] || die "on Windows, DOWNLOAD_DIR must be on a Windows drive, like /mnt/e/SafeTorrents; $rid stays in quarantine."
+    local letter=${BASH_REMATCH[1]}
+    mountpoint -q "/mnt/$letter" || die "drive ${letter^^}: isn't available in WSL. Connect it, then run: sudo mkdir -p /mnt/$letter && sudo mount -t drvfs ${letter^^}: /mnt/$letter -o metadata,uid=$(id -u),gid=$(id -g),umask=077,fmask=077 ; $rid stays in quarantine."
   fi
 
   # The day-long hold, then fresh definitions and a rescan that must agree.
@@ -451,7 +574,9 @@ release() {
     fi
   fi
 
-  [[ "$DOWNLOAD_DIR" == *.noindex ]] || warn "DOWNLOAD_DIR doesn't end in .noindex, so Spotlight will open and index what's released there. Rename it, e.g. ${DOWNLOAD_DIR%/}.noindex"
+  if [[ "$HOST_OS" == mac && "$DOWNLOAD_DIR" != *.noindex ]]; then
+    warn "DOWNLOAD_DIR doesn't end in .noindex, so Spotlight will open and index what's released there. Rename it, e.g. ${DOWNLOAD_DIR%/}.noindex"
+  fi
   mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || die "can't create $DOWNLOAD_DIR; $rid stays in quarantine."
   # .noindex: Spotlight doesn't open files in here while they're still being checked.
   local lock="$DOWNLOAD_DIR/.release-$rid.lock" tmp="$DOWNLOAD_DIR/.incoming-$rid.noindex"
@@ -466,7 +591,9 @@ release() {
   # had bugs that let a malicious server write outside the destination before any
   # check here runs. Instead the VM streams a tar, and receive.py unpacks it, taking
   # only plain files and folders, under a sandbox that can't write anywhere but $tmp.
-  [[ -x /usr/bin/sandbox-exec ]] || die "macOS's sandbox-exec is missing, so nothing can be copied out of the VM safely"
+  if [[ "$HOST_OS" == mac ]]; then
+    [[ -x /usr/bin/sandbox-exec ]] || die "macOS's sandbox-exec is missing, so nothing can be copied out of the VM safely"
+  fi
   local stage; stage=$(cd "$tmp" && pwd -P)   # the sandbox matches real paths (/private/var…)
   guest send "$rid" </dev/null | sandboxed "$stage" \
     /usr/bin/python3 -I "$ROOT/host/receive.py" "$stage" "$manifest" || die "not copying anything"
@@ -480,7 +607,8 @@ release() {
   # The verdict above came from the VM, and a VM something took over could lie. Check
   # again here with this Mac's own rules and macOS's code-signing tools. Same sandbox:
   # it reads the copy but can't write outside it or use the network.
-  echo "Checking it on your Mac too…"
+  [[ "$HOST_OS" == mac ]] || hold_programs
+  echo "Checking it on this computer too…"
   local held first
   if ! held=$(sandboxed "$stage" /usr/bin/python3 -I "$ROOT/host/recheck.py" "$stage" "$name" 2>&1); then
     printf '%s\n' "$held" >&2
@@ -490,29 +618,26 @@ release() {
   elif [[ -n "$held" ]]; then
     printf '%s\n' "$held"
   fi
-  # After the Mac's own check (which still reports any program a lying VM let through):
-  # programs never leave through a normal release: found by content as well as
-  # name, they're dropped from the copy and stay in the VM. Everything left loses its
-  # execute bit. With --program, everything is copied, but only a Mach-O file or app
-  # that Apple's codesign and Gatekeeper both accept keeps its execute bit.
-  local mode=hold prc=0
-  [[ -n "$program" ]] && mode=program
-  sandboxed "$stage" /usr/bin/python3 -I "$ROOT/host/programs.py" "$stage" "$mode" >/dev/null || prc=$?
-  if (( prc == 3 )); then
-    die "everything in $rid is a program, so it stays in the VM. Programs only leave with: safetorrent release $rid --program"
-  elif (( prc != 0 )); then
-    die "couldn't check $rid for programs; not copying anything"
-  fi
+  # On a Mac this comes after the Mac's own check, which still reports any program a
+  # lying VM let through. On Windows it comes first: nothing there can check a Windows
+  # program's signature, so the check below holds every program back unless --force,
+  # and a normal release must have dropped them already.
+  [[ "$HOST_OS" == mac ]] && hold_programs
   # And the verdict still stands: a rescan may have finished while this was copying.
   [[ "$(guest release-info "$id")" == "$info" ]] || die "the scan result changed while copying; not copying anything. Check it with: safetorrent report $rid"
 
   # macOS's quarantine flag makes Gatekeeper check any app on first open. Set it before
   # anything is in place, and if the drive won't keep it, don't release at all: an app
   # without it would open with no check.
-  local qflag; qflag="0081;$(printf %x "$(date +%s)");safetorrent;"
-  if ! find "$tmp" -exec xattr -s -w com.apple.quarantine "$qflag" {} + \
-     || ! find "$tmp" -exec sh -c 'for p; do xattr -s -p com.apple.quarantine "$p" >/dev/null 2>&1 || exit 1; done' sh {} +; then
-    die "couldn't set macOS's quarantine flag on the copy (the drive holding $DOWNLOAD_DIR may not support it), so Gatekeeper wouldn't check it; not copying anything"
+  # On Windows the same job is done by the Mark of the Web (see mark_from_internet).
+  if [[ "$HOST_OS" == wsl ]]; then
+    mark_from_internet "$tmp" || die "couldn't mark the copy as downloaded from the internet (the drive holding $DOWNLOAD_DIR must be NTFS), so SmartScreen and Office wouldn't treat it as untrusted; not copying anything"
+  else
+    local qflag; qflag="0081;$(printf %x "$(date +%s)");safetorrent;"
+    if ! find "$tmp" -exec xattr -s -w com.apple.quarantine "$qflag" {} + \
+       || ! find "$tmp" -exec sh -c 'for p; do xattr -s -p com.apple.quarantine "$p" >/dev/null 2>&1 || exit 1; done' sh {} +; then
+      die "couldn't set macOS's quarantine flag on the copy (the drive holding $DOWNLOAD_DIR may not support it), so Gatekeeper wouldn't check it; not copying anything"
+    fi
   fi
 
   # files/ holds the torrent's one top-level folder (or its one file): release that
@@ -612,8 +737,34 @@ cmd_get() {
   fi
 }
 
+# Windows: what the VM needs from WSL, before anything is installed.
+wsl_preflight() {
+  [[ -e /dev/kvm ]] || die "WSL has no /dev/kvm, so it can't run the VM. Needs Windows 11 and virtualization turned on in the BIOS (Intel VT-x / AMD-V); nested virtualization must be on: add nestedVirtualization=true under [wsl2] in %UserProfile%\\.wslconfig, then run: wsl --shutdown"
+  [[ "$(cat /proc/1/comm 2>/dev/null)" == systemd ]] || die "systemd isn't running in this WSL distro. Add [boot] systemd=true to /etc/wsl.conf, run 'wsl --shutdown' in Windows, and try again."
+}
+
+# The Lima settings that differ on Windows: QEMU instead of Apple's Virtualization
+# framework, no hostLoopback (macOS only; the host firewall does that job), and a
+# fixed SSH port, the one hole the firewall leaves (into the VM itself).
+LIMA_WSL_SET='.vmType = "qemu" | del(.networkOpts) | .ssh.localPort = 60922'
+
 cmd_setup() {
-  [[ "$(uname -s)" == Darwin ]] || die "safetorrent's host side is written for macOS"
+  case "$HOST_OS" in
+    mac) ;;
+    wsl) wsl_preflight
+         if ! id "$VM_USER" >/dev/null 2>&1 || [[ ! -x /usr/local/bin/limactl ]] || ! command -v bwrap >/dev/null \
+            || [[ ! -f /etc/sudoers.d/safetorrent ]]; then
+           bold "Installing what safetorrent needs on Windows (asks for your Linux password once)…"
+           local out
+           out=$(sudo bash "$ROOT/host/wsl/setup-root.sh" "$(id -un)") || die "the Windows setup didn't finish"
+           if [[ "$out" == *RESTART_WSL* ]]; then
+             bold "Done. Windows drives are now private to you, which takes a WSL restart: run 'wsl --shutdown' in Windows, reopen Ubuntu, and run safetorrent setup again."
+             exit 0
+           fi
+           id -nG | grep -qw "$VM_USER" || { bold "Close this Ubuntu window and open a new one (group change), then run safetorrent setup again."; exit 0; }
+         fi ;;
+    *) die "safetorrent's host side runs on macOS, or on Windows inside WSL (Ubuntu)" ;;
+  esac
   if ! command -v limactl >/dev/null; then
     command -v brew >/dev/null || die "install Homebrew first: https://brew.sh"
     bold "Installing Lima (the VM manager)…"
@@ -624,6 +775,10 @@ cmd_setup() {
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
   if [[ ! -f "$CONF" ]]; then
     cp "$ROOT/config.example" "$CONF"; chmod 600 "$CONF"
+    if [[ "$HOST_OS" == wsl ]]; then
+      local dl; dl=$(windows_downloads)
+      [[ -n "$dl" ]] && set_config DOWNLOAD_DIR "$dl"
+    fi
     echo "Created $CONF (add your VirusTotal key there)."
   fi
 
@@ -632,13 +787,18 @@ cmd_setup() {
         # `limactl disk list NAME` exits 0 even when NAME doesn't exist, so match the JSON.
         limactl disk list --json 2>/dev/null | grep -q "\"name\":\"$QDISK\"" \
           || limactl disk create "$QDISK" --size 80GiB >/dev/null
-        limactl create --name="$VM" --tty=false "$ROOT/vm/safetorrent.yaml"
+        if [[ "$HOST_OS" == wsl ]]; then
+          limactl create --name="$VM" --tty=false --set "$LIMA_WSL_SET" - < "$ROOT/vm/safetorrent.yaml"
+        else
+          limactl create --name="$VM" --tty=false "$ROOT/vm/safetorrent.yaml"
+        fi
         limactl start "$VM" ;;
     Stopped) limactl start "$VM" ;;
   esac
 
   local bin=/opt/homebrew/bin
   [[ -w "$bin" ]] || bin=/usr/local/bin
+  if [[ "$HOST_OS" == wsl ]]; then bin="$HOME/.local/bin"; mkdir -p "$bin"; fi
   if [[ -w "$bin" ]]; then
     ln -sf "$ROOT/safetorrent" "$bin/safetorrent"
     echo "Installed the command: $bin/safetorrent"
@@ -684,7 +844,14 @@ main() {
     lookups) [[ $# -ge 1 ]] || die "usage: safetorrent lookups <id>"
              ensure_vm; lookups "$1" || die "the VirusTotal/AI lookups for $1 didn't finish" ;;
     doctor)
-      if [[ -x /usr/bin/sandbox-exec ]]; then echo "  ✓ Mac: copies out of the VM are unpacked in a sandbox"
+      if [[ "$HOST_OS" == wsl ]]; then
+        if command -v bwrap >/dev/null; then echo "  ✓ Windows: copies out of the VM are unpacked in a sandbox (bubblewrap)"
+        else warn "  ✖ Windows: bubblewrap is missing, so nothing can be copied out of the VM (safetorrent setup)"; fi
+        if sudo -n /usr/sbin/nft list table inet safetorrent >/dev/null 2>&1; then echo "  ✓ Windows: the host firewall keeps the VM off local addresses"
+        else warn "  ✖ Windows: the host firewall isn't loaded (sudo systemctl restart safetorrent-firewall)"; fi
+        if command -v powershell.exe >/dev/null; then echo "  ✓ Windows: released files can get the Mark of the Web"
+        else warn "  ✖ Windows: powershell.exe isn't reachable (WSL interop off?), so nothing can be released"; fi
+      elif [[ -x /usr/bin/sandbox-exec ]]; then echo "  ✓ Mac: copies out of the VM are unpacked in a sandbox"
       else warn "  ✖ Mac: sandbox-exec is missing, so nothing can be copied out of the VM"; fi
       ensure_vm; push; guest doctor; vm_age_note ;;
     vpn) ensure_vm; push; guest "$cmd" ;;

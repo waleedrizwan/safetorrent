@@ -122,7 +122,7 @@ def item_action(item_id: str, action: str, body: basics.Body) -> dict[str, Any]:
         resolved = Path(target).resolve()
         if configfile.download_dir().resolve() not in resolved.parents or not resolved.exists():
             raise basics.ApiError("That download isn't on your Mac anymore.")
-        subprocess.run(["open", "-R", str(resolved)], check=False)  # absolute, so never read as an option
+        basics.show_in_file_manager(resolved, select=True)
     else:
         raise basics.ApiError("Unknown action.")
     workers.refresh_items()
@@ -229,7 +229,7 @@ def api_open_downloads(_body: basics.Body) -> dict[str, Any]:
     if problem:
         raise basics.ApiError(problem)
     d.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["open", str(d)], check=False)
+    basics.show_in_file_manager(d)
     return {"ok": True}
 
 

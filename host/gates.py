@@ -14,8 +14,10 @@ Runs on macOS's own Python 3.9.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -70,21 +72,81 @@ def lima_gate(version_text: str) -> str | None:
     return None
 
 
-def vm_config_gate(yaml_text: str) -> str | None:
+def vm_config_gate(yaml_text: str, host_os: str = "mac") -> str | None:
     """The VM's own copy of its config (Lima keeps it in the instance folder) must be
     sealed: plain mode (no guest agent, mounts or port forwards) and no host loopback.
+    On Windows (WSL) Lima has no hostLoopback switch: there the VM must be QEMU on the
+    fixed SSH port the host firewall allows, and host_firewall_gate does that job.
     """
     if not yaml_text:
         return "couldn't read the VM's Lima config"
     plain = re.search(r"(?m)^plain:\s*true\s*(#.*)?$", yaml_text)
-    loopback = re.search(r"(?m)^networkOpts:\s*\n(?:[ \t]+#.*\n)*[ \t]+hostLoopback:\s*false\b", yaml_text)
+    if host_os == "wsl":
+        loopback = re.search(r"(?m)^vmType:\s*\"?qemu\"?\s*(#.*)?$", yaml_text) and re.search(
+            rf"(?m)^ssh:\s*\n(?:[ \t]+.*\n)*?[ \t]+localPort:\s*{WSL_SSH_PORT}\s*$", yaml_text
+        )
+    else:
+        loopback = re.search(r"(?m)^networkOpts:\s*\n(?:[ \t]+#.*\n)*[ \t]+hostLoopback:\s*false\b", yaml_text)
     mounts = re.search(r"(?m)^mounts:\s*\[\]\s*(#.*)?$", yaml_text)
-    qdisk = re.search(r"(?m)^additionalDisks:\s*\n(?:[ \t]+#.*\n)*-[ \t]+name:[ \t]*\"?stq\"?\s*$", yaml_text)
+    qdisk = re.search(r"(?m)^additionalDisks:\s*\n(?:[ \t]+#.*\n)*[ \t]*-[ \t]+name:[ \t]*\"?stq\"?\s*$", yaml_text)
     if not (plain and loopback and mounts and qdisk):
         return (
             "the VM was built without full isolation (plain mode, no host loopback, no mounts, a separate "
             "quarantine disk). "
             "Rebuild it: safetorrent rebuild"
+        )
+    return None
+
+
+WSL_SSH_PORT = 60922
+VM_USER = "safetorrent-vm"
+FIREWALL_NETS = ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
+
+
+def firewall_rules(uid: str) -> list[str]:
+    """The output chain of host/wsl/safetorrent.nft as `nft list` prints it, in order."""
+    who = f"meta skuid {uid}"
+    return [
+        "type filter hook output priority filter; policy accept;",
+        f"{who} ct state established,related accept",
+        f"{who} reject with icmpv6 port-unreachable",
+        f"{who} ip daddr 127.0.0.1 tcp dport {WSL_SSH_PORT} accept",
+        f"{who} ip daddr @local4 udp dport 53 accept",
+        f"{who} ip daddr @local4 tcp dport 53 accept",
+        f"{who} ip daddr @local4 reject with icmp port-unreachable",
+    ]
+
+
+def host_firewall_gate(nft_text: str, vm_uid: str, ps_text: str) -> str | None:
+    """Windows (WSL) only. The VM must run as its own user, and the host firewall must
+    refuse that user's new connections to local and private addresses: without it a
+    guest reaches every service on this machine's loopback (Lima's hostLoopback switch
+    is macOS-only), other WSL distros and the LAN. Reads `nft list table inet
+    safetorrent` and `ps -eo user:32=,comm=`; the rules must be exactly ours.
+    """
+    if not nft_text or not vm_uid:
+        return (
+            "the host firewall isn't loaded, so the VM could reach this PC's own services "
+            "(sudo systemctl restart safetorrent-firewall, or safetorrent setup)"
+        )
+    chain = re.search(r"chain output \{(.*?)\}", nft_text, re.S)
+    rules = [" ".join(ln.split()) for ln in chain.group(1).splitlines() if ln.strip()] if chain else []
+    elements = re.search(r"set local4 \{.*?elements = \{(.*?)\}", nft_text, re.S)
+    nets = {e.strip() for e in elements.group(1).split(",")} if elements else set()
+    if rules != firewall_rules(vm_uid) or not set(FIREWALL_NETS) <= nets:
+        return (
+            "the host firewall isn't the one safetorrent installed, so the VM could reach this PC's own "
+            "services (sudo systemctl restart safetorrent-firewall)"
+        )
+    owners = [
+        ln.split()[0] for ln in ps_text.splitlines() if len(ln.split()) == 2 and ln.split()[1].startswith("qemu-system")
+    ]
+    if not owners:
+        return "couldn't find the VM's QEMU process"
+    if any(o != VM_USER for o in owners):
+        return (
+            f"QEMU is running as someone other than {VM_USER}, so the host firewall doesn't cover it. "
+            "Rebuild the VM: safetorrent rebuild"
         )
     return None
 
@@ -234,12 +296,17 @@ def evaluate(  # noqa: PLR0913 - keyword-only: one fact per gate
     sealed_at: str = "",
     sealed_exists: bool = False,
     revert_failed: bool = False,
+    host_os: str = "mac",
+    host_fw: str = "",
+    vm_uid: str = "",
+    host_ps: str = "",
 ) -> list[Any]:
     """Run every gate and return the reasons downloads must not start (empty means go)."""
     facts = parse_facts(facts_text)
     gates = [
         lima_gate(lima_version),
-        vm_config_gate(vm_yaml),
+        vm_config_gate(vm_yaml, host_os),
+        host_firewall_gate(host_fw, vm_uid, host_ps) if host_os == "wsl" else None,
         seal_gate(sealed_at, sealed_exists, revert_failed, mac_now),
         vpn_config_gate(cfg, wg_conf_exists),
         tunnel_gate(facts),
@@ -270,6 +337,11 @@ def sh(*cmd: str, timeout: int = TIMEOUT) -> str:
 def main() -> int:
     """Gather the facts, run the gates and print any failures; exit status 1 means blocked."""
     home = Path(os.environ.get("HOME", "~")).expanduser()
+    host_os = os.environ.get("SAFETORRENT_HOST_OS", "mac")
+    vm_uid = ""
+    if host_os == "wsl":
+        with contextlib.suppress(KeyError):
+            vm_uid = str(pwd.getpwnam(VM_USER).pw_uid)
     conf_dir = home / ".config" / "safetorrent"
     vm_dir = sh("limactl", "list", "--format", "{{.Dir}}", VM).strip()
     try:
@@ -286,11 +358,15 @@ def main() -> int:
         cfg=read_config(conf_dir / "config"),
         wg_conf_exists=(conf_dir / "wg0.conf").is_file(),
         facts_text=sh("limactl", "shell", "--workdir", "/", VM, "--", "sudo", "sh", "-c", FACTS_SH, timeout=90),
-        mac_ip=sh("/usr/bin/curl", "-4", "-s", "--max-time", "15", IP_URL),
+        mac_ip=sh("/usr/bin/curl" if host_os == "mac" else "curl", "-4", "-s", "--max-time", "15", IP_URL),
         mac_now=time.time(),
         sealed_at=sealed_at,
         sealed_exists=bool(vm_dir) and (Path(vm_dir) / "diffdisk.sealed").is_file(),
         revert_failed=(conf_dir / "revert-failed").exists(),
+        host_os=host_os,
+        host_fw=sh("sudo", "-n", "/usr/sbin/nft", "list", "table", "inet", "safetorrent") if host_os == "wsl" else "",
+        vm_uid=vm_uid,
+        host_ps=sh("ps", "-eo", "user:32=,comm=") if host_os == "wsl" else "",
     )
     for p in problems:
         print(f"  ✖ {p}", file=sys.stderr)
