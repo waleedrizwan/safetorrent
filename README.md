@@ -54,6 +54,41 @@ PATH. Then:
   to Anthropic, and costs a few cents. The Mac makes the call, so the key never
   goes into the VM.
 
+### On Windows
+
+SafeTorrent runs inside WSL 2 (Ubuntu 24.04), with the VM nested in it. You need
+Windows 11, virtualization turned on in the BIOS (Intel VT-x or AMD-V), and:
+
+1. In PowerShell: `wsl --install -d Ubuntu-24.04`. A distro of its own is best,
+   because setup makes Windows drives private to your Linux user.
+2. In `%UserProfile%\.wslconfig`, under `[wsl2]`, add `nestedVirtualization=true`,
+   then run `wsl --shutdown`.
+3. In Ubuntu: `git clone https://github.com/waleedrizwan/safetorrent && cd safetorrent && ./safetorrent setup`.
+   It asks for your Linux password once, and may ask you to restart WSL and run it again.
+
+What's different from a Mac, and why it's no weaker:
+
+- **The VM runs as its own Linux user, `safetorrent-vm`.** Lima's switch that keeps
+  the VM away from the computer's own services (`hostLoopback`) only exists on macOS.
+  On Windows a host firewall (`host/wsl/safetorrent.nft`) refuses every new
+  connection from that user to local and private addresses, so the VM can't reach
+  the app, other WSL distros, Windows or your LAN. `safetorrent gate` reads the
+  firewall itself and blocks downloads unless it's exactly the one installed.
+- **Copies out of the VM are unpacked in a bubblewrap sandbox** with no network and
+  no Windows interop, writing only into the staging folder.
+- **Released files get the Mark of the Web** (zone 3, "from the internet"), like a
+  browser download, so SmartScreen checks programs before they run and Office opens
+  documents in Protected View. They're also marked "not content indexed" so Windows
+  Search doesn't open them. If the drive can't keep the mark (it must be NTFS),
+  nothing is released.
+- **Programs:** nothing here can check a Windows signature yet, so a
+  `release --program` of a Windows program also needs `--force`.
+
+`DOWNLOAD_DIR` must be on a Windows drive, e.g. `/mnt/e/SafeTorrents` for an
+external SSD on E:. Setup points it at your Windows Downloads folder. WSL only
+mounts drives that were connected when it started; for one plugged in later,
+release tells you the `mount` command.
+
 ## Commands you'll actually use
 
 ```

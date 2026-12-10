@@ -78,6 +78,11 @@ def download_dir_problem(d: Path) -> str | None:
     parts = d.parts
     if len(parts) >= 3 and parts[1] == "Volumes" and not Path("/Volumes", parts[2]).is_dir():
         return f"The drive {parts[2]} isn't connected."
+    if basics.WSL:
+        if len(parts) < 3 or parts[1] != "mnt" or len(parts[2]) != 1:
+            return "On Windows the folder must be on a Windows drive, like /mnt/e/SafeTorrents."
+        if not os.path.ismount(f"/mnt/{parts[2]}"):
+            return f"Drive {parts[2].upper()}: isn't available in WSL. Connect it (see the README)."
     existing = d
     while not existing.exists():
         existing = existing.parent

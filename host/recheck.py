@@ -44,6 +44,11 @@ MAX_CODE_ITEMS = 500
 # What a double-click in Finder runs, or installs, with no code signature to check.
 CLICK_TO_RUN = {"command", "tool", "jar", "workflow", "action", "shortcut", "fileloc"}
 TIMEOUT = 120
+# On Windows (WSL) Apple's tools don't exist and Mac programs don't run. What matters is
+# what Windows runs; nothing here can check an Authenticode signature (yet), so every
+# Windows program is unvouched and a `release --program` needs --force for it.
+WINDOWS = os.environ.get("SAFETORRENT_HOST_OS") == "wsl"
+WINDOWS_MAGIC = tuple(m for m, desc in st.EXEC_MAGIC if "Windows" in desc)
 
 
 def tool(*cmd: str) -> tuple[int, str]:
@@ -187,6 +192,8 @@ def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
         )
         for rel in unsigned_runnables(stage, files)
     ]
+    if WINDOWS:
+        return findings + windows_runnables(stage, files)
     items = code_items(stage)
     if len(items) > MAX_CODE_ITEMS:
         return [*findings, st.finding(st.DANGER, "", f"{len(items)} programs: too many to check signatures for")]
@@ -209,6 +216,28 @@ def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
         ok, why = gatekeeper(path, kind) if kind != "program" else trusted_signature(path)
         findings.append(st.finding(st.INFO if ok else st.WARN, rel, why, **({} if ok else {"unvouched": True})))
     return findings
+
+
+def windows_runnables(stage: Path, files: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Windows host: everything Windows would run, by extension or by content."""
+    out = []
+    for rel, _size in files:
+        ext = st.ext_of(rel)
+        try:
+            head = st.read_head(stage / rel, 8)
+        except OSError:
+            head = b""
+        if st.kind_of(ext) == "exec" or ext in st.WINDOWS_RUNNABLE or head.startswith(WINDOWS_MAGIC):
+            out.append(
+                st.finding(
+                    st.WARN,
+                    rel,
+                    "Windows runs or installs this, and nothing here can check its signature, "
+                    "so nothing on your PC vouches for it",
+                    unvouched=True,
+                )
+            )
+    return out
 
 
 def blocking(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
