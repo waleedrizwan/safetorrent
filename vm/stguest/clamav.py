@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 
-from . import display, filekinds, settings, store, system
+from . import display, filekinds, filetypes, settings, store, system
 
 
 @contextlib.contextmanager
@@ -32,22 +32,25 @@ def scan_lock(on_wait: Callable[[], object] | None = None) -> Iterator[None]:
         yield
 
 
-def too_big_for_clamav(skipped: list[str], unpacked: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
-    """Findings for files ClamAV skipped because of its size limits.
+def too_big_for_clamav(
+    skipped: list[str], unpacked: frozenset[str] = frozenset(), real_media: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
+    """Findings for files ClamAV didn't fully scan because of its limits.
 
     unpacked: the folders extract_archives unpacked into, whose contents ClamAV did scan.
+    real_media: files over the size limit whose contents really are video, sound or pictures.
     """
     out: list[dict[str, Any]] = []
     media = 0
     for rel in skipped:
-        if filekinds.kind_of(filekinds.ext_of(rel)) in filekinds.MEDIA_KINDS:
-            media += 1  # big videos are normal; sniff() already checked they really are media
+        if rel in real_media:
+            media += 1  # big videos are normal
         elif rel + ".d" not in unpacked:  # unpacked: ClamAV scanned what's inside
             out.append(
                 filekinds.finding(
                     settings.WARN,
                     rel,
-                    "too large for ClamAV to scan; only VirusTotal (if set up) checked it",
+                    "too large or too deeply nested for ClamAV to scan fully; only VirusTotal (if set up) checked it",
                     unscanned=True,
                 )
             )
@@ -205,12 +208,24 @@ def clamav_scan(
         )
     parsed = parse_clamav_output(res.stdout, d, flagged)
     out += parsed.findings
-    out += too_big_for_clamav(parsed.skipped, unpacked)
+    out += too_big_for_clamav(parsed.skipped, unpacked, confirmed_media(d, parsed.too_large))
     out += unscanned_files(roots, parsed.reported)
     problem = clamav_unfinished(res, parsed)
     if problem:
         out.append(problem)
     return out
+
+
+def confirmed_media(d: Path, rels: set[str]) -> frozenset[str]:
+    """Which of these files have contents that match their video, sound or picture extension."""
+    out = set()
+    for rel in rels:
+        # The same path can exist in both folders: every copy has to pass.
+        copies = [p for p in (d / "files" / rel, d / "extracted" / rel) if p.is_file()]
+        with contextlib.suppress(OSError):
+            if copies and all(filetypes.is_real_media(filekinds.ext_of(rel), store.read_head(p)) for p in copies):
+                out.add(rel)
+    return frozenset(out)
 
 
 def clamav_cmd(roots: list[Path]) -> list[str]:
@@ -226,6 +241,10 @@ def clamav_cmd(roots: list[Path]) -> list[str]:
         "--allmatch",
         "--max-filesize=500M",
         "--max-scansize=2000M",
+        # Signatures with a regex silently skip anything over this (100M unless set).
+        "--pcre-max-filesize=500M",
+        # Those take a while on a big video, and a scan cut off by time isn't a scan.
+        "--max-scantime=1800000",
         "--alert-exceeds-max=yes",
         # 7z only checks files with an archive extension, 3 levels deep. ClamAV also catches a
         # locked zip renamed to .dat or nested deeper. Encrypted PDFs and Office files are common
@@ -246,10 +265,21 @@ class ClamavOutput:
     def __init__(self) -> None:
         """Start with nothing reported."""
         self.findings: list[dict[str, Any]] = []
-        self.skipped: list[str] = []  # over ClamAV's size limits
+        self.skipped: list[str] = []  # over any of ClamAV's limits
+        self.too_large: set[str] = set()  # of those, the ones where size (or the time it takes) was the only reason
         self.detected = False
         self.reported: collections.Counter[str] = collections.Counter()
         self.unexpected: list[str] = []
+
+    def skip(self, rel: str, alert: str) -> None:
+        """Record a file ClamAV didn't fully scan, and whether only its size was the reason."""
+        by_size = alert.endswith(("MaxFileSize", "MaxScanSize", "MaxScanTime"))
+        if rel not in self.skipped:
+            self.skipped.append(rel)
+            if by_size:
+                self.too_large.add(rel)
+        elif not by_size:
+            self.too_large.discard(rel)
 
 
 def parse_clamav_output(stdout: str, d: Path, flagged: frozenset[str]) -> ClamavOutput:
@@ -272,7 +302,7 @@ def parse_clamav_output(stdout: str, d: Path, flagged: frozenset[str]) -> Clamav
         rel = os.path.relpath(m.group(1), d)
         rel = rel.split("/", 1)[1] if "/" in rel else rel  # drop files/ or extracted/
         if m.group(3).startswith("Heuristics.Limits.Exceeded"):
-            o.skipped.append(rel)
+            o.skip(rel, m.group(3))
             continue
         o.detected = True  # an encrypted-archive alert too: exit code 1 still means the scan finished
         found = clamav_finding(rel, m.group(3), flagged)

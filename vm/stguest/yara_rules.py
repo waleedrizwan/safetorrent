@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from . import filekinds, settings, store, system
+from . import filekinds, filetypes, settings, store, system
 
 # ---------------------------------------------------------------- YARA
 
@@ -26,7 +26,7 @@ YARA_URL = "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-f
 YARA_DIR = settings.STATE_DIR / "yara"
 YARA_RULES = YARA_DIR / "rules.yarc"
 YARA_MAX_AGE_DAYS = 30
-YARA_MAX_BYTES = 256 * 1024**2  # bigger files are media or disk images; ClamAV covers those
+YARA_MAX_BYTES = 500 * 1024**2  # the same as ClamAV's limit
 YARA_DOWNLOAD_LIMIT = 100 * 1024**2
 
 
@@ -96,12 +96,15 @@ def cmd_yara_scan(args: argparse.Namespace, _cfg: filekinds.Config) -> int:
     rules = yara.load(args.rules)
     for root in map(Path, args.roots):
         for rel, size in store.walk_files(root):
-            if size > YARA_MAX_BYTES or filekinds.kind_of(filekinds.ext_of(rel)) in filekinds.MEDIA_KINDS:
-                continue
             path = str(root / rel)
             try:
-                matches = rules.match(filepath=path, timeout=60)
-            except yara.Error as e:
+                if filetypes.is_real_media(filekinds.ext_of(rel), store.read_head(root / rel)):
+                    continue
+                if size > YARA_MAX_BYTES:
+                    print(json.dumps({"path": path, "too_big": True}), flush=True)
+                    continue
+                matches = rules.match(filepath=path, timeout=300)
+            except (yara.Error, OSError) as e:
                 print(json.dumps({"path": path, "error": str(e)}), flush=True)
                 continue
             if matches:
@@ -119,12 +122,18 @@ def cmd_yara_scan(args: argparse.Namespace, _cfg: filekinds.Config) -> int:
     return 0
 
 
-def yara_scan(d: Path) -> list[dict[str, Any]]:
-    """Scan the download's files with the YARA rules, as the torrent user."""
+def yara_scan(d: Path, unpacked: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    """Scan the download's files with the YARA rules, as the torrent user.
+
+    unpacked: folders extract_archives unpacked into; the rules ran on what's inside those.
+    """
     if not YARA_RULES.exists():
         return [
             filekinds.finding(
-                settings.INFO, "", "YARA check skipped: its rules aren't downloaded yet (`safetorrent update`)"
+                settings.WARN,
+                "",
+                "YARA check skipped: its rules aren't downloaded yet (`safetorrent update`, then rescan)",
+                unscanned=True,
             )
         ]
     roots = [str(p) for p in (d / "files", d / "extracted") if p.exists()]
@@ -144,8 +153,14 @@ def yara_scan(d: Path) -> list[dict[str, Any]]:
             rel = os.path.relpath(hit["path"], d).split("/", 1)[1]  # drop files/ or extracted/
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             continue
+        if hit.get("too_big"):
+            if rel + ".d" not in unpacked:
+                out.append(filekinds.finding(settings.WARN, rel, "too large for the YARA rules", unscanned=True))
+            continue
         if hit.get("error"):
-            out.append(filekinds.finding(settings.WARN, rel, f"YARA couldn't check it ({hit['error']})"))
+            out.append(
+                filekinds.finding(settings.WARN, rel, f"YARA couldn't check it ({hit['error']})", unscanned=True)
+            )
             continue
         names = [r["rule"] + (f" ({r['description']})" if r.get("description") else "") for r in hit.get("rules", [])]
         out.append(
@@ -164,6 +179,7 @@ def yara_scan(d: Path) -> list[dict[str, Any]]:
                 "",
                 "the YARA check didn't finish: "
                 + (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1],
+                unscanned=True,
             )
         )
     return out

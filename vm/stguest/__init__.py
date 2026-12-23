@@ -29,6 +29,7 @@ MODULES = (
     "network",
     "readiness",
     "fetching",
+    "containers",
     "archives",
     "clamav",
     "yara_rules",

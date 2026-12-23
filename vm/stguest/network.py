@@ -36,9 +36,13 @@ def wg_endpoint() -> tuple[str, str] | None:
     endpoint isn't a literal IPv4 address (a hostname can't be pinned in the firewall).
     """
     try:
-        text = WG_CONF.read_text(errors="replace")
+        return parse_endpoint(WG_CONF.read_text(errors="replace"))
     except OSError:
         return None
+
+
+def parse_endpoint(text: str) -> tuple[str, str] | None:
+    """wg_endpoint() for a config's text (the Mac's gate reads its own copy)."""
     m = re.search(r"(?im)^\s*Endpoint\s*=\s*([\d.]+):(\d{1,5})\s*$", text)
     if not m or not IPV4_RE.fullmatch(m.group(1)) or not 0 < int(m.group(2)) < 65536:
         return None

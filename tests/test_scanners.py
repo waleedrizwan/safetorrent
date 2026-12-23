@@ -104,6 +104,8 @@ class ClamAV(unittest.TestCase):
         self.assertTrue(out[0]["unscanned"])
 
     def test_oversized_videos_dont_hold_a_movie_back(self):
+        self.put("files/Film/film.mkv", b"\x1a\x45\xdf\xa3")
+        self.put("files/Film/extras.mp4", b"\0\0\0\x18ftypmp42")
         out = self.scan(
             clam(
                 2,
@@ -247,7 +249,7 @@ class ClamAV(unittest.TestCase):
 
     def test_every_file_accounted_for_is_clean(self):
         a, b, e = self.put("files/Show/a.exe"), self.put("files/Show/x: OK"), self.put("files/empty", b"")
-        film = self.put("files/Show/film.mkv")
+        film = self.put("files/Show/film.mkv", b"\x1a\x45\xdf\xa3")
         (self.d / "files" / "Show" / "link").symlink_to("a.exe")
         out = self.scan(
             clam(
@@ -355,12 +357,17 @@ class Yara(unittest.TestCase):
     def test_no_rules_yet(self):
         st.YARA_RULES.unlink()
         out, calls = self.scan("")
-        self.assertEqual((st.max_level(out), calls), (st.INFO, []))
+        self.assertEqual((st.max_level(out), out[0]["unscanned"], calls), (st.WARN, True, []))
 
     def test_scanner_skips_media_and_reports_matches(self):
         """cmd_yara_scan with a stand-in for the yara module (only installed in the VM)."""
         root = self.d / "files"
-        for rel, data in {"Show/ep1.mkv": b"video", "Show/x.exe": b"MZbad", "Show/ok.txt": b"fine"}.items():
+        for rel, data in {
+            "Show/ep1.mkv": b"\x1a\x45\xdf\xa3video",
+            "Show/fake.mkv": b"text",
+            "Show/x.exe": b"MZbad",
+            "Show/ok.txt": b"fine",
+        }.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
         seen = []
@@ -377,7 +384,7 @@ class Yara(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(sys.modules, {"yara": fake}), contextlib.redirect_stdout(out):
             st.cmd_yara_scan(argparse.Namespace(rules="r", roots=[str(root)]), {})
-        self.assertEqual(sorted(seen), ["ok.txt", "x.exe"])
+        self.assertEqual(sorted(seen), ["fake.mkv", "ok.txt", "x.exe"])
         self.assertEqual([json.loads(x)["path"] for x in out.getvalue().splitlines()], [str(root / "Show" / "x.exe")])
 
 

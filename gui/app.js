@@ -115,6 +115,9 @@ const VERDICT = {
 };
 
 const HELD = ["UNSCANNED", "UNVOUCHED"];
+// A clean copy waits a day after its scan; the command line says so in the error.
+const waiting = (m) => (S.errors[m.id] || "").includes("is held until");
+const lastRelease = {};  // what was asked for, so "copy now" asks for the same thing without the wait
 const macHeld = (m) => (S.errors[m.id] || "").includes("your Mac's own check");
 
 function chambers(m) {
@@ -151,8 +154,9 @@ function chambers(m) {
   if (st === "scanned") {
     if (releasing) Object.assign(c[3], { cls: "active indeterminate", state: "Copying" });
     else if (verdict === "CLEAN" && macHeld(m)) Object.assign(c[3], { cls: "held", state: "Held by your Mac" });
+    else if (waiting(m)) Object.assign(c[3], { cls: "held", state: "Waiting a day" });
     else if (verdict === "CLEAN" && S.errors[m.id]) Object.assign(c[3], { cls: "held", state: "Copy failed" });
-    else if (verdict === "CLEAN") c[3].state = m.auto_release ? "Copying soon" : "Ready";
+    else if (verdict === "CLEAN") c[3].state = m.auto_release ? "A day after the scan" : "Ready";
     else if (verdict === "WARNING") Object.assign(c[3], { cls: "held", state: "Waiting for you" });
     else Object.assign(c[3], { cls: "fail", state: "Kept in the VM" });
   }
@@ -197,6 +201,8 @@ function actions(m) {
   // A failed automatic copy is never retried on its own, so offer it again.
   else if (st === "scanned" && v === "CLEAN" && (!m.auto_release || S.errors[m.id])) out.push(b("release", "Copy to my Mac", ""));
   if (st === "scanned" && (v === "SUSPICIOUS" || v === "INFECTED")) out.push(b("force-release", "Copy anyway", "danger"));
+  if (st === "scanned" && waiting(m)) out.push(b("release-now", "Copy now, skip the wait", "danger"));
+  if (["scanned", "released"].includes(st) && ["software", "iso"].includes(m.category)) out.push(b("program-release", "Copy with its programs", "danger"));
   if (st === "released") out.push(b("reveal", "Show in Finder", ""), b("release-again", "Copy again"));
   if (["scanned", "released"].includes(st)) out.push(b("scan", "Scan again"));
   if (!["queued", "downloading", "scanning"].includes(st)) {
@@ -362,12 +368,18 @@ $("items").addEventListener("click", async (e) => {
     : m && m.release_verdict === "UNVOUCHED" ? `"${m.name}" has programs no antivirus has a verdict on.`
     : m && `The scan flagged "${m.name}" as ${m.scan.verdict.toLowerCase()}.`;
   if (act === "force-release" && !confirm(`${why} Copy it to your Mac anyway?`)) return;
+  if (act === "program-release" && !confirm(`Programs, disk images and archives with programs in them normally stay in the VM. Copy everything in "${m.name}" to your Mac?`)) return;
+  if (act === "release-now" && !confirm(`The wait gives virus scanners a day to catch up with new malware. Copy "${m.name}" now?`)) return;
+  const forced = m && (m.release_verdict || (m.scan && m.scan.verdict)) !== "CLEAN" || (m && macHeld(m));
   const map = {
+    "program-release": ["release", { program: true, force: !!forced, again: !!m && m.status === "released" }],
+    "release-now": ["release", { ...lastRelease[id], no_wait: true }],
     start: ["start", {}], "force-start": ["start", { force: true }], stop: ["stop", {}], scan: ["scan", {}],
     release: ["release", {}], "force-release": ["release", { force: true }], "release-again": ["release", { again: true }],
     delete: ["delete", {}], reveal: ["reveal", {}],
   };
   const [action, body] = map[act];
+  if (action === "release") lastRelease[id] = body;
   t.disabled = true;
   try {
     await api(`/api/items/${id}/${action}`, body);

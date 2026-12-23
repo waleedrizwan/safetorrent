@@ -84,7 +84,8 @@ def vt_candidates(d: Path) -> list[tuple[int, str, Path, str]]:
         for rel, size in store.walk_files(root):
             kind = filekinds.kind_of(filekinds.ext_of(rel))
             head = store.read_head(root / rel, 16)
-            if any(head.startswith(m) for m, _ in filetypes.EXEC_MAGIC):
+            is_code = any(head.startswith(m) for m, _ in filetypes.EXEC_MAGIC)
+            if is_code or filetypes.is_script(filekinds.ext_of(rel), head):
                 kind = "exec"
             if kind in VT_RANK and size > 0:
                 candidates.append((VT_RANK[kind], rel, root / rel, kind))

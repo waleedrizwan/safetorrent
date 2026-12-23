@@ -69,7 +69,6 @@ def api_add(body: basics.Body) -> dict[str, Any]:
             raise basics.ApiError("That .torrent file couldn't be read.") from None
     else:
         raise basics.ApiError("Paste a magnet link or choose a .torrent file.")
-    mac_gate()  # fetching the file list already talks to peers
     stage = Path(tempfile.mkdtemp())
     path = stage / ("src-" + secrets.token_hex(6) + suffix)
     path.write_bytes(data)
@@ -82,6 +81,7 @@ def api_add(body: basics.Body) -> dict[str, Any]:
         args.append("--no-auto-release")
     appstate.set_busy("add", "Reading the torrent's file list")
     try:
+        mac_gate()  # fetching the file list already talks to peers
         vmlink.push_inbox(path)
         meta: dict[str, Any] = vmlink.guest(*args, timeout=400)
     finally:
@@ -101,8 +101,12 @@ def item_action(item_id: str, action: str, body: basics.Body) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{6,40}", item_id):
         raise basics.ApiError("Unknown download.")
     if action == "start":
-        mac_gate()
-        vmlink.guest("start", item_id, *(["--force"] if body.get("force") else []))
+        appstate.set_busy(f"start:{item_id}", "Running the safety checks")
+        try:
+            mac_gate()
+            vmlink.guest("start", item_id, *(["--force"] if body.get("force") else []))
+        finally:
+            appstate.set_busy(f"start:{item_id}", None)
     elif action == "scan":
         vmlink.guest("start", item_id, "--scan-only")
     elif action == "stop":
@@ -112,7 +116,7 @@ def item_action(item_id: str, action: str, body: basics.Body) -> dict[str, Any]:
         appstate.State.auto_released.discard(item_id)
     elif action == "release":
         appstate.State.auto_released.add(item_id)
-        workers.release(item_id, bool(body.get("force")), bool(body.get("again")))
+        workers.release(item_id, [o for o in workers.RELEASE_OPTIONS if body.get(o) is True])
     elif action == "reveal":
         item = next((m for m in appstate.State.items if m["id"] == item_id), None)
         target = item and item.get("released_to")

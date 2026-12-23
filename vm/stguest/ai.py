@@ -20,6 +20,7 @@ AI_MAX_FILES = 300
 AI_MAX_FINDINGS = 200
 AI_MAX_PROGRAMS = 20
 AI_MAX_CONCERNS = 10
+AI_MAX_DATA = 900_000  # bytes; host/lookups.py refuses a request over 1 MiB
 STRINGS_RE = re.compile(rb"[\x20-\x7e]{8,}")
 AI_SCHEMA = {
     "type": "object",
@@ -89,10 +90,22 @@ def program_facts(d: Path) -> list[dict[str, Any]]:
     return out
 
 
+def fit(data: dict[str, Any]) -> str:
+    """The scan data as JSON, dropping the least telling entries until the Mac will take it:
+    very long names mustn't be a way to dodge the review.
+    """
+    text = json.dumps(data, indent=1)
+    while len(json.dumps(text)) > AI_MAX_DATA:
+        longest = max(("files", "findings", "programs"), key=lambda k: len(json.dumps(data[k])))
+        data = {**data, longest: data[longest][: len(data[longest]) // 2], "truncated": True}
+        text = json.dumps(data, indent=1)
+    return text
+
+
 def ai_request(meta: dict[str, Any], findings: list[dict[str, Any]], programs: list[dict[str, Any]]) -> dict[str, Any]:
     """Build the AI review request the Mac sends to the Anthropic API."""
     data = {
-        "torrent_name": meta.get("name", ""),
+        "torrent_name": str(meta.get("name", ""))[:1000],
         "category": meta.get("category", ""),
         "total_size": meta.get("total", 0),
         "file_count": meta.get("file_count", 0),
@@ -110,7 +123,7 @@ def ai_request(meta: dict[str, Any], findings: list[dict[str, Any]], programs: l
         # Scans of malware can trip a safety classifier; the API then retries on another model.
         "fallbacks": "default",
         "system": AI_SYSTEM,
-        "messages": [{"role": "user", "content": "<scan_data>\n" + json.dumps(data, indent=1) + "\n</scan_data>"}],
+        "messages": [{"role": "user", "content": "<scan_data>\n" + fit(data) + "\n</scan_data>"}],
     }
 
 
@@ -118,18 +131,25 @@ def ai_review(meta: dict[str, Any], findings: list[dict[str, Any]], d: Path, rep
     """Findings from Claude's review (sent by the Mac, which holds the key): warnings and
     dangers only, never anything that clears a file.
     """
+    if isinstance(reply, dict) and reply.get("st_off") is True:  # switched off on the Mac since the VM last heard
+        return [filekinds.finding(settings.INFO, "", "AI review is switched off")]
+    # It was asked for, so a review that didn't happen is a check that didn't run.
     if isinstance(reply, dict) and "st_error" in reply:
-        return [filekinds.finding(settings.INFO, "", f"AI review didn't run ({str(reply['st_error'])[:200]})")]
+        return [
+            filekinds.finding(
+                settings.WARN, "", f"AI review didn't run ({str(reply['st_error'])[:200]})", unscanned=True
+            )
+        ]
     if not isinstance(reply, dict) or reply.get("stop_reason") != "end_turn":
         why = reply.get("stop_reason") if isinstance(reply, dict) else "no answer"
-        return [filekinds.finding(settings.INFO, "", f"AI review didn't finish ({why})")]
+        return [filekinds.finding(settings.WARN, "", f"AI review didn't finish ({why})", unscanned=True)]
     text = "".join(
         b.get("text", "") for b in reply.get("content", []) if isinstance(b, dict) and b.get("type") == "text"
     )
     try:
         concerns = json.loads(text)["concerns"]
     except (ValueError, KeyError, TypeError):
-        return [filekinds.finding(settings.INFO, "", "AI review's answer couldn't be read")]
+        return [filekinds.finding(settings.WARN, "", "AI review's answer couldn't be read", unscanned=True)]
     # Only paths that exist in this download: a made-up one shows as about the whole torrent.
     known = (
         {f["path"] for f in meta.get("files", [])}

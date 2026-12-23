@@ -121,6 +121,23 @@ class AutoRelease(ServerBase):
         self.tick([item()])
         self.assertEqual(self.released(), [ID, ID])
 
+    def test_never_while_something_else_uses_the_vm(self):
+        """A release restores the VM, which would pull it out from under anything else."""
+        State = self.srv.State
+        State.looked_up = {("abcdef0125", None)}
+        for busy, others in (
+            ({"add": "Reading"}, []),
+            ({"update": "Updating"}, []),
+            ({"release:abcdef0124": "Copying"}, []),
+            ({}, [item(status="downloading", id="abcdef0125")]),
+            ({}, [item(lookups="pending", id="abcdef0125")]),
+        ):
+            with self.subTest(busy=busy, others=others), mock.patch.object(State, "busy", busy):
+                self.tick([item(), *others])
+                self.assertEqual(self.released(), [])
+        self.tick([item(), item(id="abcdef0124")])
+        self.assertEqual(self.released(), [ID])  # one at a time
+
     def test_manual_release_stops_a_later_auto_release(self):
         self.request("POST", f"/api/items/{ID}/release", {})
         self.tick([item()])
@@ -128,7 +145,7 @@ class AutoRelease(ServerBase):
 
     def test_copy_again_passes_again(self):
         self.request("POST", f"/api/items/{ID}/release", {"again": True})
-        self.release.assert_called_once_with(ID, False, True)
+        self.release.assert_called_once_with(ID, ["again"])
 
     def test_release_command_flags(self):
         mock.patch.stopall()  # the real release(), with the CLI mocked
@@ -136,8 +153,10 @@ class AutoRelease(ServerBase):
             mock.patch.object(self.srv.vmlink, "cli", return_value="") as cli,
             mock.patch.object(self.srv.workers, "refresh_items"),
         ):
-            self.srv.release(ID, force=True, again=True)
-        cli.assert_called_once_with("release", ID, "--force", "--again")
+            self.srv.release(ID, ["force", "again", "program", "no_wait"])
+        cli.assert_called_once_with(
+            "release", ID, "--force", "--again", "--program", "--no-wait", timeout=self.srv.workers.RELEASE_TIMEOUT
+        )
 
     def test_vpn_failure_rechecks_health(self):
         self.srv.State.items = [item(status="downloading", verdict=None)]

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import filekinds, filetypes, settings, store, system, torrentfile
+from . import containers, filekinds, filetypes, settings, store, system, torrentfile
 
 # ---------------------------------------------------------------- unprivileged parsing
 #
@@ -57,6 +57,7 @@ def cmd_inspect(args: argparse.Namespace, _cfg: filekinds.Config) -> int:
     for (rel, _s), (as_rel, _) in zip(files, shown_as):
         try:
             findings += filetypes.sniff(as_rel, store.read_head(root / rel), args.category)
+            findings += containers.content_findings(as_rel, root / rel, args.category)
         except OSError:
             findings.append(filekinds.finding(settings.DANGER, as_rel, "couldn't be read to check what it really is"))
     print(json.dumps({"findings": findings}))

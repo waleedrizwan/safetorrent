@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vm"))
+import stguest  # the VM agent's rules, from this repo (never the VM's copy)
+
 VM = "safetorrent"
 MIN_LIMA = (2, 3, 0)
 MAX_HANDSHAKE_AGE = 180  # WireGuard re-handshakes every 2 minutes on a live tunnel
@@ -40,6 +43,10 @@ echo "now=$(date +%s)"
 echo "defs=$(stat -c %Y /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null | sort -n | tail -1)"
 iptables -w -S ST_OUT 2>/dev/null | sed 's/^/ipt4=/'
 ip6tables -w -S ST_OUT 2>/dev/null | sed 's/^/ipt6=/'
+iptables -w -S ST_DNS 2>/dev/null | sed 's/^/dns4=/'
+iptables -w -S OUTPUT 2>/dev/null | sed 's/^/out4=/'
+ip6tables -w -S OUTPUT 2>/dev/null | sed 's/^/out6=/'
+echo "uid=$(id -u torrent 2>/dev/null)"
 # Right after a restore the tunnel can take a moment to pass traffic: three tries.
 for try in 1 2 3; do
   ip=$(runuser -u torrent -- curl -4 -s --max-time 15 https://api.ipify.org 2>/dev/null) && [ -n "$ip" ] && break
@@ -48,6 +55,7 @@ done
 echo "exit_ip=$ip"
 """
 
+RULE_KEYS = ("ipt4", "ipt6", "dns4", "out4", "out6")
 PRIVATE4 = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10"
 
 
@@ -140,12 +148,12 @@ def vpn_config_gate(cfg: dict[str, Any], wg_conf_exists: bool) -> str | None:
 
 def parse_facts(text: str) -> dict[str, Any]:
     """Parse the key=value facts the VM prints about its network and definitions."""
-    facts: dict[str, Any] = {"ipt4": [], "ipt6": []}
+    facts: dict[str, Any] = {k: [] for k in RULE_KEYS}
     for line in (text or "").splitlines():
         key, sep, value = line.partition("=")
         if not sep:
             continue
-        if key in ("ipt4", "ipt6"):
+        if key in RULE_KEYS:
             facts[key].append(value.strip())
         else:
             facts[key] = value.strip()
@@ -187,6 +195,35 @@ def firewall_gate(facts: dict[str, Any]) -> str | None:
         or len(rules6) != 2
     ):
         return "the VM's firewall lets the downloader use IPv6"
+    return None
+
+
+def rules_of(facts: dict[str, Any], key: str) -> list[str]:
+    """The rules (not the chain's own -N or -P line) the VM printed for one chain."""
+    return [r for r in facts.get(key) or [] if r.startswith("-A ")]
+
+
+def hooked(rules: list[str], jump: str) -> bool:
+    """Return True if OUTPUT reaches the jump: it's there, and nothing before it lets traffic past."""
+    if jump not in rules:
+        return False
+    return all(r.endswith(("-j ST_OUT", "-j ST_DNS")) for r in rules[: rules.index(jump)])
+
+
+def hooks_gate(facts: dict[str, Any], cfg: dict[str, Any], wg_conf: str) -> str | None:
+    """The chains must be exactly the ones this Mac's copy of the rules calls for, in that
+    order, and OUTPUT must actually send traffic through them.
+    """
+    resolver = stguest.dns_resolver(cfg)
+    want = stguest.firewall_rules(True, stguest.parse_endpoint(wg_conf), resolver)
+    chains = (("ipt4", "iptables"), ("ipt6", "ip6tables"), ("dns4", "dns"))
+    if any(rules_of(facts, key) != want[name] for key, name in chains):
+        return "the VM's firewall rules aren't the ones this Mac expects: safetorrent reset, then try again"
+    owner = f"-A OUTPUT -m owner --uid-owner {facts.get('uid') or '?'} -j ST_OUT"
+    dns = [f"-A OUTPUT -p {p} -m {p} --dport 53 -j ST_DNS" for p in ("udp", "tcp")]
+    jumps = [("out4", owner), ("out6", owner), *(("out4", j) for j in dns)]
+    if not all(hooked(rules_of(facts, key), jump) for key, jump in jumps):
+        return "the VM's firewall rules are loaded but not switched on for the downloader"
     return None
 
 
@@ -234,6 +271,7 @@ def evaluate(  # noqa: PLR0913 - keyword-only: one fact per gate
     sealed_at: str = "",
     sealed_exists: bool = False,
     revert_failed: bool = False,
+    wg_conf: str = "",
 ) -> list[Any]:
     """Run every gate and return the reasons downloads must not start (empty means go)."""
     facts = parse_facts(facts_text)
@@ -243,7 +281,7 @@ def evaluate(  # noqa: PLR0913 - keyword-only: one fact per gate
         seal_gate(sealed_at, sealed_exists, revert_failed, mac_now),
         vpn_config_gate(cfg, wg_conf_exists),
         tunnel_gate(facts),
-        firewall_gate(facts),
+        firewall_gate(facts) or hooks_gate(facts, cfg, wg_conf),
         defs_gate(facts, mac_now),
         leak_gate(facts.get("exit_ip", ""), mac_ip),
     ]
@@ -280,6 +318,10 @@ def main() -> int:
         sealed_at = (Path(vm_dir) / "sealed-at").read_text() if vm_dir else ""
     except OSError:
         sealed_at = ""
+    try:
+        wg_conf = (conf_dir / "wg0.conf").read_text(errors="replace")
+    except OSError:
+        wg_conf = ""  # vpn_config_gate says so
     problems = evaluate(
         lima_version=sh("limactl", "--version"),
         vm_yaml=vm_yaml,
@@ -291,6 +333,7 @@ def main() -> int:
         sealed_at=sealed_at,
         sealed_exists=bool(vm_dir) and (Path(vm_dir) / "diffdisk.sealed").is_file(),
         revert_failed=(conf_dir / "revert-failed").exists(),
+        wg_conf=wg_conf,
     )
     for p in problems:
         print(f"  ✖ {p}", file=sys.stderr)

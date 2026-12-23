@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from . import appstate, basics, vmlink
@@ -108,13 +109,21 @@ def refresh_items() -> None:
             appstate.State.items_error = str(e)
 
 
-def release(item_id: str, force: bool = False, again: bool = False) -> None:
-    """Copy an item to the Mac with the CLI, recording any error for the page."""
+RELEASE_OPTIONS = ("force", "again", "program", "no_wait")
+
+
+def release(item_id: str, options: Iterable[str] = ()) -> None:
+    """Copy an item to the Mac with the CLI, recording any error for the page.
+    options: which of RELEASE_OPTIONS the person asked for, passed on as --force and so on.
+    """
     appstate.set_busy(f"release:{item_id}", "Copying to your Mac")
     try:
-        vmlink.cli("release", item_id, *(["--force"] if force else []), *(["--again"] if again else []))
+        flags = ["--" + o.replace("_", "-") for o in RELEASE_OPTIONS if o in options]
+        vmlink.cli("release", item_id, *flags, timeout=RELEASE_TIMEOUT)
         appstate.State.release_errors.pop(item_id, None)
     except Exception as e:
+        if "is held until" in str(e):  # asked for too early: it can still be copied by itself later
+            appstate.State.auto_released.discard(item_id)
         appstate.State.release_errors[item_id] = str(e) if isinstance(e, basics.ApiError) else f"Copy failed: {e}"
         raise
     finally:
@@ -139,6 +148,17 @@ def ensure_vm_running() -> None:
 
 
 HOLD_SECONDS = 86400
+RELEASE_TIMEOUT = 3600  # restores the VM, updates its definitions, rescans and copies
+
+
+def idle() -> bool:
+    """A release restores the VM first, so it can't start while anything else is using it."""
+    working = any(m["status"] in ("queued", "downloading", "scanning") for m in appstate.State.items)
+    looking_up = any(
+        m["status"] == "scanned" and (m.get("scan") or {}).get("lookups") in ("pending", "ai")
+        for m in appstate.State.items
+    )
+    return not working and not looking_up and not appstate.State.busy
 
 
 def hold_over(item_id: str, verdict: str) -> bool:
@@ -169,6 +189,7 @@ def items_worker() -> None:
                     for m in appstate.State.items
                 ):
                     threading.Thread(target=appstate.refresh_health, daemon=True).start()
+                may_release = idle()
                 for m in list(appstate.State.items):
                     verdict = (m.get("scan") or {}).get("verdict")
                     lookups = (m.get("scan") or {}).get("lookups")
@@ -180,14 +201,18 @@ def items_worker() -> None:
                             threading.Thread(
                                 target=lambda i=m["id"]: _quiet(vmlink.cli, "lookups", i), daemon=True
                             ).start()
+                    # The day counts from the scan, whatever it found.
+                    held = m["status"] == "scanned" and lookups == "done" and not hold_over(m["id"], str(verdict))
                     if (
-                        m["status"] == "scanned"
+                        may_release
+                        and not held
+                        and m["status"] == "scanned"
                         and verdict == "CLEAN"
                         and lookups == "done"
                         and m.get("auto_release")
                         and m["id"] not in appstate.State.auto_released
-                        and hold_over(m["id"], verdict)
                     ):
+                        may_release = False  # one at a time
                         appstate.State.auto_released.add(m["id"])
                         threading.Thread(target=lambda i=m["id"]: _quiet(release, i), daemon=True).start()
         except Exception:  # noqa: BLE001 - the poller must outlive any one bad refresh
