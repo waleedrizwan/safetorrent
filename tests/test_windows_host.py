@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -143,6 +144,14 @@ class WindowsPrograms(unittest.TestCase):
         self.assertEqual(held, ["Pack/disk.vhdx", "Pack/link.url", "Pack/renamed.txt", "Pack/setup.exe"])
         with mock.patch.object(programs, "WINDOWS", False):
             self.assertNotIn("Pack/link.url", programs.programs(self.stage))
+
+    def test_hold_drops_an_archive_with_a_windows_runnable_in_it(self):
+        with zipfile.ZipFile(self.stage / "Pack" / "extras.zip", "w") as z:
+            z.writestr("setup.inf", b"[Version]\n")
+        with mock.patch.object(programs, "WINDOWS", True):
+            self.assertIn("Pack/extras.zip", programs.programs(self.stage))
+        with mock.patch.object(programs, "WINDOWS", False):
+            self.assertNotIn("Pack/extras.zip", programs.programs(self.stage))
 
     def test_recheck_holds_every_windows_program(self):
         with mock.patch.object(recheck, "WINDOWS", True):

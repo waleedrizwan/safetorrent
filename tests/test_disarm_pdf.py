@@ -79,6 +79,44 @@ class DisarmPdf(unittest.TestCase):
         _dest, removed = self.disarm(src)
         self.assertEqual(removed, 0)
 
+    def test_attachments_without_a_type_and_long_action_chains(self):
+        """Audit: an attachment is still one without its optional /Type, and a script can sit
+        at the end of a long chain of harmless actions."""
+        pdf = pikepdf.new()
+        pdf.add_blank_page()
+        action = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="app.alert(1)")
+        for _ in range(200):
+            action = pikepdf.Dictionary(S=pikepdf.Name.URI, URI="http://x", Next=action)
+        spec = pikepdf.Dictionary(
+            Type=pikepdf.Name.Filespec, F="evil.exe", EF=pikepdf.Dictionary(F=pdf.make_stream(b"MZ PAYLOAD"))
+        )
+        model = pikepdf.Dictionary(OnInstantiate=pdf.make_stream(b"model script"))
+        pdf.pages[0].Annots = pdf.make_indirect(
+            pikepdf.Array(
+                [
+                    pikepdf.Dictionary(Subtype=pikepdf.Name.FileAttachment, FS=spec),
+                    pikepdf.Dictionary(Subtype=pikepdf.Name.Link, A=action),
+                    pikepdf.Dictionary(Subtype=pikepdf.Name("/3D"), X=model),
+                ]
+            )
+        )
+        # A picture that happens to be named /EF, and one named /AF, aren't attachments.
+        pdf.pages[0].Resources = pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(EF=pdf.make_stream(b"picture one"), AF=pdf.make_stream(b"picture two"))
+        )
+        src = self.tmp / "in2.pdf"
+        pdf.save(src)
+        dest, removed = self.disarm(src)
+        self.assertGreaterEqual(removed, 3)
+        with pikepdf.open(dest) as out:
+            whole = b"".join(
+                o.read_bytes() if isinstance(o, pikepdf.Stream) else o.unparse(resolved=True) for o in out.objects
+            )
+        for gone in (b"PAYLOAD", b"app.alert", b"model script"):
+            self.assertNotIn(gone, whole)
+        for kept in (b"http://x", b"picture one", b"picture two"):
+            self.assertIn(kept, whole)
+
 
 if __name__ == "__main__":
     unittest.main()

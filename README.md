@@ -13,18 +13,25 @@ safetorrent get "magnet:?xt=urn:btih:…"
 ## What it does
 
 1. Looks at the file list before downloading anything and rejects the obvious
-   tricks (`movie.mp4.exe`, a program inside a "movie", a 2 MB 1080p film).
+   tricks (`movie.mp4.exe`, a program inside a "movie"). It warns about odd ones,
+   like a 2 MB 1080p film, and asks first.
 2. Downloads inside a Lima VM that shares no folders with the Mac and can't
    reach your home network or the Mac's own services. Every download goes
    through Proton VPN with a kill switch; the Mac checks the tunnel and runs a
    leak test itself before each one, and refuses if anything fails.
-3. In films, shows and books, rebuilds videos, pictures, subtitles and PDFs to
-   strip anything hidden in them (attached fonts, metadata, scripts).
+3. In films, shows and books, rebuilds MKV, MP4, MOV and WebM videos, JPEG and PNG
+   pictures, subtitles and PDFs to drop what's hidden in them (fonts, scripts,
+   attached files). Pictures are fully re-encoded; video and sound are repackaged,
+   not re-encoded. Other kinds (EPUB, AVI, music...) can't be rebuilt, and the
+   report says which those were.
 4. Scans everything: real file type vs. extension, unpacks archives and disk
    images, ClamAV (plus Sanesecurity's malware lists), YARA rules, Windows
    code signatures, and hash lookups on VirusTotal and CIRCL hashlookup.
-5. Checks the copy again on the Mac (the same rules, plus Apple's code-signing
-   checks for any app), then copies CLEAN results to
+   Archives and disk images are recognised by their contents, whatever they're named.
+5. Holds it for a day, so virus scanners can catch up with anything new. Then it
+   restores the VM to a clean copy, gets fresh virus definitions and scans again.
+6. Checks the copy again on the Mac, under the name it will have there (the same
+   rules, plus Apple's code-signing checks for any app), then copies CLEAN results to
    `~/Downloads/SafeTorrents.noindex` (or wherever `DOWNLOAD_DIR` points, such
    as an external drive). Every other verdict stays in the VM unless you copy
    it with `--force`.
@@ -92,11 +99,12 @@ release tells you the `mount` command.
 ## Commands you'll actually use
 
 ```
-safetorrent get <magnet|file.torrent>   download, scan, release
+safetorrent get <magnet|file.torrent>   download and scan (nothing is copied yet)
 safetorrent list                        what's in quarantine
 safetorrent report <id>                 why it got the verdict it did
-safetorrent release <id> [--force]      copy to your Mac (see verdicts below)
-safetorrent release <id> --program      also copy programs (normally kept in the VM)
+safetorrent release <id> [--force]      copy to your Mac, a day after the scan (see verdicts below)
+safetorrent release <id> --no-wait      copy now, skipping the day but not the second scan
+safetorrent release <id> --program      also copy programs and disk images (normally kept in the VM)
 safetorrent purge <id|all>              delete from the VM
 safetorrent health                      are the safety checks green (VM's view)
 safetorrent gate                        the same checks, decided on the Mac
@@ -105,7 +113,8 @@ safetorrent stop                        shut the VM down to free RAM
 safetorrent rebuild                     fresh VM (do it monthly; empties quarantine)
 ```
 
-`safetorrent` with no arguments lists the rest.
+`safetorrent` with no arguments lists the rest. The app copies clean downloads by
+itself once their day is up, if it's running.
 
 ## Verdicts and what `release` does
 
@@ -113,28 +122,32 @@ safetorrent rebuild                     fresh VM (do it monthly; empties quarant
 |---|---|---|
 | CLEAN | every check passed | copies |
 | WARNING | something a check couldn't rule out | needs `--force` |
-| UNVOUCHED | a program nothing vouches for | needs `--force` |
-| UNSCANNED | part of it couldn't be scanned | needs `--force` |
+| UNVOUCHED | a program nothing vouches for | needs `--force`, and `--program` for the program itself |
+| UNSCANNED | a check didn't run, or part of it couldn't be scanned | needs `--force` |
 | SUSPICIOUS | a check flagged it | needs `--force` |
 | INFECTED | a virus scanner identified malware | needs `--force` |
 
 `--force` is an override, not a second opinion: only use it when you trust
 where the file came from. The Mac's own re-check can also hold a download back,
-which `--force` overrides too.
+which `--force` overrides too. If the second scan comes back worse than the
+result you saw, even `--force` stops once so you can look at the new one.
 
 ## Programs stay in the VM
 
 A normal `release` never copies a program: apps, installers, disk images, scripts
 and Windows, Linux or Mac executables, recognised by what they contain, not
-just their names. They're listed and left in the VM, and nothing that is copied
-keeps an execute bit. To take programs out on purpose:
+just their names. That includes Linux ISOs, and zip and tar archives with a program
+anywhere in them. They're listed and left in the VM, and nothing that is copied
+keeps an execute bit. (The Mac can't look inside `.rar` and `.7z` files, so for
+those it relies on the VM's scan.) To take programs out on purpose:
 
 ```
 safetorrent release <id> --program
 ```
 
 Even then, only a Mac app or program that Apple's `codesign` and Gatekeeper
-both accept stays executable.
+both accept stays executable. For a Linux ISO, give `get` the publisher's checksum
+with `--sha256`; without it, an ISO is almost always UNVOUCHED or UNSCANNED.
 
 ## Where released files go
 
@@ -157,10 +170,12 @@ your Mac, you're trusting the scan. A few specifics:
   file; it has no valid, unrevoked code-signing signature from a publisher
   Windows or Apple trusts) is held as UNVOUCHED. That's what brand-new malware
   looks like. Copy it only if you trust where it came from:
-  `safetorrent release <id> --force`.
+  `safetorrent release <id> --force --program`.
 - The Mac also holds anything a double-click would run that macOS can't check a
   signature on: `.command`, `.jar`, `.workflow` and executable files with no
-  extension. The same `--force` copies them.
+  extension. The same `--force --program` copies them.
+- A video or song is as risky as the player that opens it: a file that attacks the
+  video decoder itself survives being repackaged. Keep your player up to date.
 - Rebuilt media isn't byte-identical to the torrent's, so you can't seed it
   back. `DISARM_MEDIA=no` in the config keeps the originals.
 - VirusTotal and CIRCL hashlookup see the hashes of the files they're asked

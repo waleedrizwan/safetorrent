@@ -447,7 +447,7 @@ class AiReview(unittest.TestCase):
         self.assertEqual(len(out), st.AI_MAX_CONCERNS)
         self.assertLessEqual(len(out[0]["msg"]), 420)
 
-    def test_failures_are_informational_never_blocking(self):
+    def test_a_review_that_didnt_happen_is_unscanned_never_clean(self):
         cases = [
             (self.answer([], stop="refusal"), None, "didn't finish (refusal)"),
             ({"stop_reason": "end_turn", "content": [{"type": "text", "text": "not json"}]}, None, "couldn't be read"),
@@ -457,7 +457,7 @@ class AiReview(unittest.TestCase):
         for answer, error, words in cases:
             with self.subTest(words):
                 out, _, _ = self.review(answer, error=error)
-                self.assertEqual([f["level"] for f in out], [st.INFO])
+                self.assertEqual([(f["level"], f.get("unscanned")) for f in out], [(st.WARN, True)])
                 self.assertIn(words, out[0]["msg"])
 
 

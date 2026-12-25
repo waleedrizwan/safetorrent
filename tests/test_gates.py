@@ -24,16 +24,16 @@ additionalDisks:
 - name: stq
   format: true
 """
+WG_CONF = "[Interface]\nPrivateKey = x\n[Peer]\nEndpoint = 185.159.157.1:51820\n"
+WANT = gates.stguest.firewall_rules(True, ("185.159.157.1", "51820"), "1.1.1.1")
+OWNER = "-A OUTPUT -m owner --uid-owner 998 -j ST_OUT"
+DNS = [f"-A OUTPUT -p {p} -m {p} --dport 53 -j ST_DNS" for p in ("tcp", "udp")]
 FW = {
-    "ipt4": [
-        "-N ST_OUT",
-        "-A ST_OUT -o lo -j RETURN",
-        "-A ST_OUT -d 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 -j REJECT",
-        "-A ST_OUT -o wg0 -j RETURN",
-        "-A ST_OUT -m mark --mark 0xca6c -j RETURN",
-        "-A ST_OUT -j REJECT --reject-with icmp-port-unreachable",
-    ],
-    "ipt6": ["-N ST_OUT", "-A ST_OUT -o lo -j RETURN", "-A ST_OUT -j REJECT --reject-with icmp6-port-unreachable"],
+    "ipt4": ["-N ST_OUT", *WANT["iptables"]],
+    "ipt6": ["-N ST_OUT", *WANT["ip6tables"]],
+    "dns4": ["-N ST_DNS", *WANT["dns"]],
+    "out4": ["-P OUTPUT ACCEPT", *DNS, OWNER],
+    "out6": ["-P OUTPUT ACCEPT", OWNER],
 }
 
 
@@ -44,10 +44,11 @@ def facts(**over):
         "now": str(NOW),
         "defs": str(NOW - 86400),
         "exit_ip": "185.159.157.1",
+        "uid": "998",
         **over,
     }
     lines = [f"{k}={v}" for k, v in f.items() if v is not None]
-    lines += [f"{k}={r}" for k in ("ipt4", "ipt6") for r in over.get("_" + k, FW[k])]
+    lines += [f"{k}={r}" for k in FW for r in over.get("_" + k, FW[k])]
     return "\n".join(ln for ln in lines if not ln.startswith("_"))
 
 
@@ -62,6 +63,7 @@ def evaluate(**over):
         "mac_now": NOW,
         "sealed_at": str(NOW - 86400),
         "sealed_exists": True,
+        "wg_conf": WG_CONF,
     }
     args.update(over)
     return gates.evaluate(**args)
@@ -114,6 +116,24 @@ class Gates(unittest.TestCase):
         self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=ipv6_open))))
         self.assertTrue(any("IPv6" in p for p in evaluate(facts_text=facts(_ipt6=[]))))
         self.assertTrue(evaluate(facts_text=facts(_ipt4=[])))
+
+    def test_rules_in_the_wrong_order_or_not_switched_on_block(self):
+        """Audit: a rule letting everything out first, or a chain nothing jumps to, passed."""
+        body = FW["ipt4"][1:]
+        for name, over in {
+            "everything allowed first": {"_ipt4": ["-A ST_OUT -j RETURN", *body]},
+            "LAN allowed before its reject": {"_ipt4": ["-A ST_OUT -d 192.168.0.0/16 -j RETURN", *body]},
+            "extra hole before the kill switch": {"_ipt4": [*body[:-1], "-A ST_OUT -p udp -j RETURN", body[-1]]},
+            "another VPN server": {"_ipt4": [r.replace("185.159.157.1", "6.6.6.6") for r in body]},
+            "DNS open": {"_dns4": ["-A ST_DNS -j RETURN"]},
+            "never reached": {"_out4": ["-P OUTPUT ACCEPT", *DNS]},
+            "never reached over IPv6": {"_out6": []},
+            "for another user": {"_out4": [*DNS, OWNER.replace("998", "1000")]},
+            "accepted before it": {"_out4": ["-A OUTPUT -j ACCEPT", *DNS, OWNER]},
+            "unknown user": {"uid": ""},
+        }.items():
+            with self.subTest(name):
+                self.assertTrue(any("firewall" in p for p in evaluate(facts_text=facts(**over))))
 
     def test_stale_or_missing_definitions_block(self):
         self.assertTrue(any("days old" in p for p in evaluate(facts_text=facts(defs=str(NOW - 8 * 86400)))))

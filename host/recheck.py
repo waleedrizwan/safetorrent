@@ -182,6 +182,7 @@ def recheck(stage: Path, name: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = st.check_names(files, category, name, inner=True)
     for rel, _size in files:
         findings += st.sniff(rel, st.read_head(stage / rel), category)
+        findings += st.content_findings(rel, stage / rel, category)
     findings += [
         st.finding(
             st.WARN,

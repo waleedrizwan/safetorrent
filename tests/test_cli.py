@@ -19,9 +19,15 @@ FAKE_LIMACTL = r"""#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
   --version) echo "limactl version ${FAKE_LIMA_VERSION:-2.3.0}" ;;
-  list) echo Running ;;
+  list)
+    # A VM folder with a sealed disk, so a restore works; stop and start are remembered.
+    if [[ "$*" == *.Dir* ]]; then
+      mkdir -p "$FAKE_LOG.dir"; echo sealed > "$FAKE_LOG.dir/diffdisk.sealed"; echo used00 > "$FAKE_LOG.dir/disk"; echo "$FAKE_LOG.dir"
+    else cat "$FAKE_LOG.status" 2>/dev/null || echo Running; fi ;;
+  stop) echo Stopped > "$FAKE_LOG.status" ;;
+  start) echo Running > "$FAKE_LOG.status"; echo restored >> "$FAKE_LOG.vm" ;;
   shell)
-    while [[ "$1" != st-guest ]]; do shift; done; shift
+    while [[ "$1" != st-guest ]]; do shift; done; shift; [[ "$1" != --json ]] || shift
     case "$1" in
       send)
         # The download as a tar stream. bsdtar keeps symlinks, FIFOs and modes as they are,
@@ -48,7 +54,9 @@ print(json.dumps({os.path.relpath(os.path.join(d, n), root): [os.path.getsize(os
       hashlib.sha256(open(os.path.join(d, n), "rb").read()).hexdigest()]
       for d, _, ns in os.walk(root) for n in ns if os.path.isfile(os.path.join(d, n))
       and not os.path.islink(os.path.join(d, n))}))' "$FAKE_VM_FILES"; fi ;;
-      mark-released|last) ;;
+      items) echo "${FAKE_ITEMS:-}" ;;
+      last) echo "${FAKE_LAST:-}" ;;
+      get|mark-released) ;;
       *) echo "unexpected guest call: $*" >&2; exit 9 ;;
     esac ;;
   copy) mkdir -p "$FAKE_LOG.pushed"; shift; [[ "$1" == -r ]] && shift; while [[ $# -gt 1 ]]; do cp -R "$1" "$FAKE_LOG.pushed/"; shift; done ;;
@@ -200,7 +208,10 @@ class Release(ReleaseBase):
 
     def test_rescan_with_fresh_definitions_runs_before_the_copy(self):
         self.release("scanned", "CLEAN")
-        self.assertEqual(Path(str(self.log) + ".vm").read_text().split(), ["refresh-defs", "rescan", "lookups"])
+        self.assertEqual(
+            Path(str(self.log) + ".vm").read_text().split(),
+            ["restored", "vpn", "refresh-defs", "rescan", "lookups", "restored"],
+        )
         calls = self.calls()
         rescan = next(i for i, c in enumerate(calls) if "st-guest rescan" in c)
         self.assertFalse(any("st-guest send" in c for c in calls[:rescan]))
@@ -216,7 +227,8 @@ class Release(ReleaseBase):
         res = self.release("scanned", "CLEAN", "Show", "--no-wait", hold_over=False)
         self.assertNotIn("is held until", res.stderr)
         self.assertEqual(
-            Path(str(self.log) + ".vm").read_text().split(), ["lookups", "refresh-defs", "rescan", "lookups"]
+            Path(str(self.log) + ".vm").read_text().split(),
+            ["lookups", "restored", "vpn", "refresh-defs", "rescan", "lookups", "restored"],
         )
 
     def test_api_keys_stay_on_the_mac(self):

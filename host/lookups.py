@@ -17,7 +17,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vm"))
+import stguest  # the VM agent's code, from this repo (never the VM's copy)
 
 VT_URL = "https://www.virustotal.com/api/v3/files/"
 VT_MAX = 50
@@ -101,7 +105,10 @@ def ai_body(req: object) -> bytes:
         and isinstance(msgs[0].get("content"), str)
     ):
         raise ValueError("the VM sent an unexpected AI review request")
-    body = json.dumps(req).encode()
+    # The VM only supplies the scan's data. What Claude is asked, and how, is this Mac's own copy.
+    ours = stguest.ai_request({}, [], [])
+    ours["messages"] = [{"role": "user", "content": msgs[0]["content"]}]
+    body = json.dumps(ours).encode()
     if len(body) > AI_MAX_BYTES:
         raise ValueError("the VM's AI review request is too big")
     return body

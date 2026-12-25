@@ -132,7 +132,7 @@ def scan(d: Path, meta: dict[str, Any], cfg: filekinds.Config, quiet: bool = Fal
     locked = frozenset(f["path"] for f in findings if f.get("encrypted"))
     findings += clamav.clamav_scan(d, on_wait=wait_for_other_scan, flagged=locked, unpacked=frozenset(unpacked))
     fetching.set_phase(d, meta, "YARA rules")
-    findings += yara_rules.yara_scan(d)
+    findings += yara_rules.yara_scan(d, frozenset(unpacked))
     # VirusTotal and the AI review run when the Mac sends their answers (apply-lookups);
     # until then programs carry a stand-in that keeps them from being called clean.
     base = json.loads(json.dumps(findings))

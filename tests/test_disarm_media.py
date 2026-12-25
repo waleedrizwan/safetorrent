@@ -35,6 +35,20 @@ class Subtitles(unittest.TestCase):
             st.sanitize_subtitle(utf16, "srt").decode("utf-16"), "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n"
         )
 
+    def test_font_sections_players_would_still_find_are_dropped(self):
+        """Audit: libass breaks lines at \\r, takes "[Fonts] x" as [Fonts], and ignores the extension."""
+        events = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n"
+        whirring = b"1\n00:00:01,000 --> 00:00:02,000\n[Graphics whirring]\n[Fonts of wisdom]\nHi\n"
+        self.assertEqual(st.sanitize_subtitle(whirring, "srt"), whirring)
+        for head in (b"[Fonts] x\n", b"; c\r[Fonts]\n", b"\xef\xbb\xbf[Fonts]\n", b"[FONTS\n"):
+            for ext in ("ass", "srt", "vtt"):
+                with self.subTest(head=head, ext=ext):
+                    out = st.sanitize_subtitle(b"[Script Info]\n" + head + b"fontname: evil.ttf\n" + events, ext)
+                    self.assertNotIn(b"evil.ttf", out)
+                    self.assertIn(b"Dialogue: 0,0:00:01.00", out)
+        spoken = b"1\n00:00:01,000 --> 00:00:02,000\n[Door opens]\nHi\n"
+        self.assertEqual(st.sanitize_subtitle(spoken, "srt"), spoken)
+
     def test_huge_lines_are_cut(self):
         self.assertEqual(len(st.sanitize_subtitle(b"A" * 10**6, "srt")), st.SUB_MAX_LINE)
 
@@ -96,6 +110,37 @@ class Disarm(unittest.TestCase):
         ffmpeg = next(c[c.index("--") + 1 :] for c in steps if "ffmpeg" in c and "ep1.mkv" in " ".join(c))
         self.assertNotIn("0:t", " ".join(ffmpeg))  # attachments (fonts) aren't copied
         self.assertEqual(ffmpeg[ffmpeg.index("-c") + 1], "copy")
+
+    def test_fonts_inside_an_mkv_subtitle_track_are_blanked(self):
+        def element(ident, data):
+            return bytes.fromhex(ident) + (0x4000 | len(data)).to_bytes(2, "big") + data
+
+        cluster = bytes.fromhex("1f43b675")
+        track = b"[Script Info]\n; " + cluster + b" planted\n[Fonts]\nevil"
+        film = (
+            element("1a45dfa3", b"webm")
+            + bytes.fromhex("1853806701ffffffffffffff")  # a segment of unknown size, as when streaming
+            + element("1654ae6b", track)
+            + element("1f43b675", b"video [Fonts] bytes")
+        )
+        path = self.put("x.mkv", film)
+        with (
+            mock.patch.object(st.disarming, "take_output", return_value=True),
+            mock.patch.object(st.system, "run_step", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            problem, _ = st.rebuild_one(self.d, path, "x.mkv", self.d / "out.mkv")
+        self.assertIsNone(problem)
+        self.assertEqual(path.read_bytes(), film.replace(b"[Fonts]\nevil", b"[xonts]\nevil"))
+        self.assertEqual(st.mkv_header_end(b"\0 not matroska"), 14)  # can't be followed: all of it is searched
+
+    def test_kinds_that_cant_be_rebuilt_are_named(self):
+        self.put("Book/book.epub", b"PK\x03\x04")
+        self.put("Book/disc.vob", b"\0\0\x01\xba")
+        self.put("Book/readme.txt", b"hi")
+        out = self.disarm()
+        self.assertEqual([f["level"] for f in out], [st.INFO])
+        self.assertIn("2 file(s)", out[0]["msg"])
+        self.assertIn(".epub, .vob", out[0]["msg"])
 
     def test_failure_keeps_the_original_and_warns(self):
         video = self.put("Show/ep1.mkv", b"\x1a\x45\xdf\xa3" + b"\0" * 60)

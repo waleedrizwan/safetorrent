@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -23,9 +24,11 @@ DISARM_IMAGES = {"jpg", "jpeg", "png"}
 DISARM_SUBS = {"srt", "vtt", "ass", "ssa"}
 DISARM_PDF = {"pdf"}
 DISARM_ALL = DISARM_VIDEO | DISARM_IMAGES | DISARM_SUBS | DISARM_PDF
+DISARM_MKV = {"mkv", "webm"}
+NOT_REBUILT_KINDS = ("video", "audio", "image", "doc", "macro")
 DISARM_CATEGORIES = ("media", "docs")
 SUB_MAX_LINE = 64 * 1024
-ASS_SECTIONS = {b"[script info]", b"[v4+ styles]", b"[v4 styles]", b"[events]"}  # no [fonts] or [graphics]
+ASS_SECTIONS = (b"[script info]", b"[v4+ styles]", b"[v4 styles]", b"[events]")  # no [fonts] or [graphics]
 SUB_CONTROL = bytes(c for c in range(32) if c not in (9, 10, 13)) + b"\x7f"
 PDF_BAD_ACTIONS = {
     "/JavaScript",
@@ -38,6 +41,17 @@ PDF_BAD_ACTIONS = {
     "/Sound",
     "/Movie",
 }
+PDF_EMBEDDED = {"/F", "/UF", "/DOS", "/Mac", "/Unix"}  # where a file specification keeps its files
+PDF_BAD_KEYS = (
+    "/AA",
+    "/JS",
+    "/OpenAction",
+    "/XFA",
+    "/EmbeddedFiles",
+    "/JavaScript",
+    "/RichMediaContent",
+    "/OnInstantiate",  # a 3D model's script
+)
 
 
 def disarm_enabled(cfg: filekinds.Config, meta: dict[str, Any]) -> bool:
@@ -58,18 +72,68 @@ def sanitize_subtitle(data: bytes, ext: str) -> bytes:
     utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
     if utf16:
         data = data.decode("utf-16", "replace").encode("utf-8")
-    out, section = [], None
-    for raw in data.split(b"\n"):
-        line = raw.rstrip(b"\r").translate(None, SUB_CONTROL)[:SUB_MAX_LINE]
-        if ext in ("ass", "ssa"):
-            head = line.strip().lower()
-            if head.startswith(b"[") and head.endswith(b"]"):
-                section = head
-            if section is not None and section not in ASS_SECTIONS:
-                continue
-        out.append(line)
+    # Players break lines at a lone \r too, and tell ASS by its contents, whatever the extension.
+    lines = [
+        raw.translate(None, SUB_CONTROL)[:SUB_MAX_LINE]
+        for raw in data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+    ]
+    heads = [line.replace(b"\xef\xbb\xbf", b"").strip().lower() for line in lines]
+    is_ass = ext in ("ass", "ssa") or any(h.startswith(ASS_SECTIONS) for h in heads)
+    out, keep = [], True
+    for line, head in zip(lines, heads):
+        # libass reads "[Fonts] anything" as [Fonts], so match how the line starts.
+        if is_ass and head.startswith(b"["):
+            keep = head.startswith(ASS_SECTIONS)
+        if keep:
+            out.append(line)
     result = b"\n".join(out)
     return result.decode("utf-8", "replace").encode("utf-16") if utf16 else result
+
+
+MKV_SEGMENT, MKV_CLUSTER = 0x18538067, 0x1F43B675  # the whole film, and where its pictures and sound start
+MKV_HEADER_MAX = 64 * 1024**2
+
+
+def ebml_number(data: bytes, at: int, *, keep_marker: bool) -> tuple[int, int]:
+    """(value, bytes used) of a Matroska element's id (marker kept) or size (marker dropped)."""
+    first = data[at]  # IndexError past the end, ValueError on a zero byte: not Matroska
+    length = 9 - first.bit_length() if first else 0
+    raw = data[at : at + length]
+    if not length or len(raw) != length:
+        raise ValueError("not a Matroska number")
+    value = int.from_bytes(raw, "big")
+    return (value if keep_marker else value & ((1 << 7 * length) - 1)), length
+
+
+def mkv_header_end(head: bytes) -> int:
+    """Where the first cluster starts, found by walking the elements: its four bytes could
+    also be planted in a subtitle's text. The end of head if it can't be followed.
+    """
+    at = 0
+    try:
+        while at < len(head):
+            element, used = ebml_number(head, at, keep_marker=True)
+            if element == MKV_CLUSTER:
+                return at
+            size, size_used = ebml_number(head, at + used, keep_marker=False)
+            at += used + size_used + (0 if element == MKV_SEGMENT else size)
+    except (IndexError, ValueError):
+        pass
+    return len(head)
+
+
+def blank_track_fonts(target: Path) -> bool:
+    """An ASS subtitle track inside an .mkv can carry its own [Fonts] section, which copying
+    the track keeps. Rename the section in place, same length, so no player reads fonts from
+    it. Only in the file's header: that's where players look, and the video isn't touched.
+    """
+    with open(target, "r+b") as fh:
+        head = fh.read(MKV_HEADER_MAX)
+        found = [m.start() for m in re.finditer(rb"(?i)\[(?:fonts|graphics)", head[: mkv_header_end(head)])]
+        for at in found:
+            fh.seek(at + 1)
+            fh.write(b"x")
+    return bool(found)
 
 
 def ffmpeg_cmd(ext: str, src: Path, dest: Path) -> list[str]:
@@ -92,6 +156,7 @@ def ffmpeg_cmd(ext: str, src: Path, dest: Path) -> list[str]:
             "0",
             "-max_muxing_queue_size",
             "9999",
+            *(["-write_crc32", "0"] if ext in DISARM_MKV else []),  # blank_track_fonts edits the header
             "-y",
             str(dest),
         ]
@@ -112,23 +177,21 @@ class PdfScrubber:
         """Return True for a PDF dictionary or array stored inline (not a shared object)."""
         return isinstance(v, self.containers) and not v.is_indirect
 
-    def scrub(self, o: Any, depth: int = 0) -> None:
-        """Remove active content (JavaScript, actions, embedded files) from a PDF object, recursively."""
-        if depth > 64:
-            return
-        if isinstance(o, self.pikepdf.Array):
-            for item in o:
-                if self.direct_container(item):
-                    self.scrub(item, depth + 1)
-            return
-        if not isinstance(o, (self.pikepdf.Dictionary, self.pikepdf.Stream)):
-            return
-        if self.strip(o):
-            return
-        for k in list(o.keys()):
-            v = o[k]
-            if self.direct_container(v):
-                self.scrub(v, depth + 1)
+    def scrub(self, o: Any) -> None:
+        """Remove active content (JavaScript, actions, embedded files) from a PDF object and everything in it."""
+        waiting = [o]  # a list, not recursion: a chain of any depth is followed to its end
+        while waiting:
+            o = waiting.pop()
+            if isinstance(o, self.pikepdf.Array):
+                waiting += [item for item in o if self.direct_container(item)]
+            elif isinstance(o, (self.pikepdf.Dictionary, self.pikepdf.Stream)) and not self.strip(o):
+                waiting += [o[k] for k in list(o.keys()) if self.direct_container(o[k])]
+
+    def is_embedded_files(self, ef: Any) -> bool:
+        """Return True for a file specification's /EF. Its /Type is optional, and a font or
+        picture can happen to be named /EF, so go by what's in it.
+        """
+        return isinstance(ef, self.pikepdf.Dictionary) and set(ef.keys()) <= PDF_EMBEDDED
 
     def strip(self, o: Any) -> bool:
         """Remove a dictionary's active entries; True if it was a bad action, now emptied."""
@@ -137,7 +200,13 @@ class PdfScrubber:
                 del o[k]
             self.removed += 1
             return True
-        for k in ("/AA", "/JS", "/OpenAction", "/XFA", "/EmbeddedFiles", "/JavaScript", "/RichMediaContent"):
+        if "/EF" in o and self.is_embedded_files(o["/EF"]):
+            for k in list(o["/EF"].keys()):
+                if isinstance(o["/EF"][k], self.pikepdf.Stream):
+                    o["/EF"][k].write(b"")
+            del o["/EF"]
+            self.removed += 1
+        for k in PDF_BAD_KEYS:
             if k in o:
                 del o[k]
                 self.removed += 1
@@ -199,6 +268,56 @@ def replace_bytes(target: Path, data: bytes) -> None:
             os.unlink(tmp)
 
 
+def not_rebuilt(d: Path) -> list[dict[str, Any]]:
+    """Say which films, sound, pictures and books are still exactly as the torrent had them."""
+    exts = sorted(
+        ext
+        for ext in (filekinds.ext_of(rel) for rel, size in store.walk_files(d / "files") if size > 0)
+        if ext not in DISARM_ALL and (filekinds.kind_of(ext) in NOT_REBUILT_KINDS or ext in ("sub", "idx", "sup"))
+    )
+    if not exts:
+        return []
+    kinds = ", ".join(f".{e}" for e in dict.fromkeys(exts))
+    msg = f"{len(exts)} file(s) of kinds that can't be rebuilt are as the torrent had them, only scanned: {kinds}"
+    return [filekinds.finding(settings.INFO, "", msg)]
+
+
+def removed_count(stdout: str) -> int:
+    """How many active entries disarm-pdf says it took out."""
+    try:
+        return max(0, int(json.loads(stdout.strip().splitlines()[-1])["removed"]))
+    except (ValueError, KeyError, TypeError, IndexError):
+        return 0
+
+
+def rebuild_one(d: Path, src: Path, rel: str, dest: Path) -> tuple[dict[str, Any] | None, int]:
+    """Rebuild one video, picture or PDF through dest: (what went wrong, active entries removed)."""
+    ext = filekinds.ext_of(rel)
+    cmd = (
+        ["/usr/bin/python3", "-I", str(settings.AGENT), "disarm-pdf", str(src), str(dest)]
+        if ext in DISARM_PDF
+        else ffmpeg_cmd(ext, src, dest)
+    )
+    res = system.run_step(
+        cmd,
+        system.step_unit("disarm", d.name),
+        "RuntimeMaxSec=10800",
+        *system.offline_sandbox("1G", dest.parent),
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    done = res.returncode == 0 and take_output(dest, src)
+    dest.unlink(missing_ok=True)
+    if not done:
+        why = (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1][:200]
+        msg = f"couldn't be rebuilt to strip anything hidden in it ({why}); this is the original"
+        return filekinds.finding(settings.WARN, rel, msg), 0
+    if ext in DISARM_MKV:
+        blank_track_fonts(src)
+    return None, removed_count(res.stdout) if ext in DISARM_PDF else 0
+
+
 def disarm(d: Path, on_progress: Callable[[str], object] = lambda _msg: None) -> list[dict[str, Any]]:
     """Rebuild the download's videos, pictures, subtitles and PDFs in place (files/ is
     root's by now). ffmpeg and pikepdf parse hostile files, so they run as the torrent
@@ -207,10 +326,10 @@ def disarm(d: Path, on_progress: Callable[[str], object] = lambda _msg: None) ->
     targets = [
         (rel, size) for rel, size in store.walk_files(d / "files") if filekinds.ext_of(rel) in DISARM_ALL and size > 0
     ]
+    out: list[dict[str, Any]] = not_rebuilt(d)
     if not targets:
-        return []
-    out: list[dict[str, Any]] = []
-    rebuilt = 0
+        return out
+    rebuilt = removed = 0
     work = d / "disarm"
     shutil.rmtree(work, ignore_errors=True)
     # Safe as root: d is root-owned and disarm/ was just removed, so nothing can be planted here.
@@ -240,35 +359,17 @@ def disarm(d: Path, on_progress: Callable[[str], object] = lambda _msg: None) ->
                     )
                 )
                 continue
-            dest = work / f"{n}.{ext}"
-            cmd = (
-                ["/usr/bin/python3", "-I", str(settings.AGENT), "disarm-pdf", str(src), str(dest)]
-                if ext in DISARM_PDF
-                else ffmpeg_cmd(ext, src, dest)
-            )
-            res = system.run_step(
-                cmd,
-                system.step_unit("disarm", d.name),
-                "RuntimeMaxSec=10800",
-                *system.offline_sandbox("1G", work),
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if res.returncode == 0 and take_output(dest, src):
-                rebuilt += 1
+            problem, count = rebuild_one(d, src, rel, work / f"{n}.{ext}")
+            removed += count
+            if problem:
+                out.append(problem)
             else:
-                why = (res.stderr.strip().splitlines() or [f"exit code {res.returncode}"])[-1][:200]
-                out.append(
-                    filekinds.finding(
-                        settings.WARN,
-                        rel,
-                        f"couldn't be rebuilt to strip anything hidden in it ({why}); this is the original",
-                    )
-                )
-            dest.unlink(missing_ok=True)
+                rebuilt += 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    if removed:
+        msg = f"took {removed} script(s), automatic action(s) or embedded file(s) out of the PDFs"
+        out.append(filekinds.finding(settings.INFO, "", msg))
     if rebuilt:
         out.append(
             filekinds.finding(

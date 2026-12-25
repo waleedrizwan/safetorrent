@@ -15,10 +15,20 @@ from typing import Any
 
 from . import ai, display, filekinds, pipeline, reputation, settings, store, system
 
+NAME_MAX = 120
+
 
 def safe_folder_name(name: str, fallback: str) -> str:
     """A torrent's name as a single, harmless folder name on the Mac."""
-    cleaned = re.sub(r"[\x00-\x1f\x7f/\\:]", "_", filekinds.BIDI_RE.sub("", name)).strip(". ")[:120]
+    cleaned = re.sub(r"[\x00-\x1f\x7f/\\:]", "_", filekinds.BIDI_RE.sub("", name)).strip(". ")
+    if len(cleaned) > NAME_MAX:
+        # Cut the middle, never the end: "….terminal.txt" cut at the end became a .terminal,
+        # after every check had seen a .txt.
+        ext = re.search(r"\.[A-Za-z0-9]{1,10}$", cleaned)
+        tail = ext.group() if ext else ""
+        cut = cleaned[: NAME_MAX - len(tail)].rstrip(". ")
+        # With no extension to keep, the cut mustn't create one.
+        cleaned = cut + tail if tail or not filekinds.ext_of(cut) else cut.replace(".", "_")
     return cleaned or fallback
 
 

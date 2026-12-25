@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from . import display, filekinds, isolated, settings, store, system
+from . import containers, display, filekinds, isolated, settings, store, system
 
 DISK_RESERVE = 1024**3  # unpacking stops if the VM's free space falls below this
 DISK_POLL_SECONDS = 2
@@ -44,6 +44,30 @@ def disk_guard(unit: str) -> Iterator[threading.Event]:
 def unpackable(ext: str) -> bool:
     """Return True for an extension 7-Zip unpacks for checking: archives and OS images."""
     return filekinds.kind_of(ext) == "archive" or ext in filekinds.UNPACKABLE_IMAGES
+
+
+def should_unpack(rel: str, path: Path) -> bool:
+    """Return True for anything that holds other files, going by its contents as well as its name."""
+    if unpackable(filekinds.ext_of(rel)):
+        return True
+    try:
+        return containers.hides_a_container(rel, path) is not None
+    except OSError:
+        return False  # unreadable: inspect() and ClamAV both report it
+
+
+def stands_alone(rel: str, path: Path) -> bool:
+    """A "later volume" that is a whole archive by itself, hiding behind a harmless first part."""
+    try:
+        if re.search(r"\.z\d\d$", rel.lower()):
+            return containers.complete_zip(path)
+        if not re.search(r"\.(?!001)\d{3}$", rel) or containers.container_kind(path) is None:
+            return False
+        # Every part of a RAR set starts like a RAR: then it's the first part that counts.
+        first = path.with_suffix(".001")
+        return not (store.read_head(path, 4) == b"Rar!" and first.is_file() and store.read_head(first, 4) == b"Rar!")
+    except OSError:
+        return False
 
 
 def first_volumes(name: str) -> set[str]:
@@ -187,14 +211,14 @@ def extract_archives(  # noqa: PLR0913 - depth and unpacked are keyword-only boo
     names = {rel.lower() for rel, _ in files}
     for rel, size in files:
         ext = filekinds.ext_of(rel)
-        if not unpackable(ext):
+        if not should_unpack(rel, root / rel):
             continue
-        skip, problems = volume_findings(rel, names)
+        skip, problems = (False, []) if stands_alone(rel, root / rel) else volume_findings(rel, names)
         out += problems
         if skip:
             continue
         # Programs are expected inside an OS image, as in a software torrent.
-        inner_category = "software" if category == "iso" and ext in filekinds.UNPACKABLE_IMAGES else category
+        inner_category = "software" if category == "iso" and filekinds.kind_of(ext) != "archive" else category
         if not sevenz:
             display.die("7-Zip isn't installed in the VM, so archives can't be checked; run `safetorrent setup`")
         src = root / rel
@@ -231,7 +255,7 @@ def unpacked_findings(  # noqa: PLR0913 - depth and unpacked are keyword-only bo
         for f in nested:
             f["path"] = str(Path(rel + ".d") / f["path"])
         out += nested
-    elif any(unpackable(filekinds.ext_of(p)) for p, _ in inner):
+    elif any(should_unpack(p, dest / p) for p, _ in inner):
         # ClamAV still looks inside these, but nothing checks their names or contents' types.
         out.append(
             filekinds.finding(
@@ -239,6 +263,7 @@ def unpacked_findings(  # noqa: PLR0913 - depth and unpacked are keyword-only bo
                 rel,
                 "contains archives nested more than 3 deep; those weren't "
                 "unpacked, so their file names weren't checked",
+                unscanned=True,
             )
         )
     return out

@@ -9,8 +9,8 @@ from . import display, settings
 
 # ---------------------------------------------------------------- file kinds
 
-VIDEO = {"mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "webm", "flv", "3gp", "vob"}
-AUDIO = {"mp3", "flac", "aac", "m4a", "ogg", "oga", "opus", "wav", "alac", "ape", "wma", "aiff", "dsf"}
+VIDEO = {"mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "webm", "flv", "3gp", "vob", "ogv"}
+AUDIO = {"mp3", "flac", "aac", "m4a", "ogg", "oga", "opus", "wav", "alac", "ape", "wma", "aiff", "dsf", "m4b", "mka"}
 IMAGE = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic"}
 SIDECAR = {
     "srt",
@@ -76,7 +76,16 @@ ARCHIVES = {
     "cpio",
     "cpgz",
     "pax",
+    "tbz",
+    "taz",
+    "tlz",
+    "tzst",
+    "zipx",
+    "z",
+    "lzh",
+    "lha",
 }
+# More images than these mount on a Mac (.cdr, .toast...): containers.py knows them by content.
 DISK_IMAGES = {"iso", "img", "bin"}
 UNPACKABLE_IMAGES = {"iso", "img", "dmg"}  # 7z opens these, so their contents get scanned
 # .mobileconfig installs a configuration profile: a root certificate, a VPN, device management.
@@ -99,9 +108,9 @@ EXEC = ALWAYS_DANGER | set(
     "exe msi msp msix appx dll sys com bat cmd ps1 psm1 vbs js reg jar msc chm gadget application "  # Windows
     "dmg pkg mpkg app command tool workflow scpt scptd applescript kext dylib bundle plugin prefpane "
     "saver osax xpc action fileloc shortcut framework appex qlgenerator mdimporter sparseimage sparsebundle "  # macOS
-    "sh bash zsh run appimage deb rpm so py pl rb desktop apk".split()  # Linux/other
+    "sh bash zsh csh tcsh ksh fish run appimage deb rpm so py pyw pyc pl rb desktop apk jnlp".split()  # Linux/other
 )
-JUNK = {"url", "website", "webloc", "inetloc"}
+JUNK = {"url", "website", "webloc", "inetloc", "afploc", "ftploc", "vncloc", "mailloc", "newsloc", "atloc"}
 # What Windows runs, installs, mounts or hands to a handler that can run code, beyond
 # EXEC. Only the host side uses this, when it is Windows (the VM's verdicts don't).
 WINDOWS_RUNNABLE = {
@@ -164,21 +173,40 @@ BUNDLES = (
     "pkg",
     "mpkg",
     "sparsebundle",
+    "systemextension",
+    "osax",
+    "vst3",
+    "wdgt",
 )
+# Bundles too, but ordinary words that end folder names ("Missing.in.Action"): only with
+# the Contents folder every real one has.
+WORD_BUNDLES = ("component", "service", "action", "vst")
 
 
 Config = dict[str, str]  # ~/.config/safetorrent/config, merged over DEFAULTS
 
 
+def bundle_ext(parts: list[str], i: int) -> str:
+    """The bundle type of the i-th folder in a path split at /, or "" if it isn't a bundle."""
+    p = parts[i]
+    ext = p.lower().rstrip(". ").rsplit(".", 1)[-1] if "." in p.lstrip(".") else ""
+    if ext in BUNDLES or (ext in WORD_BUNDLES and parts[i + 1 : i + 2] and parts[i + 1].lower() == "contents"):
+        return ext
+    return ""
+
+
 def ext_of(path: str) -> str:
     """Return a path's lowercased extension, treating bundle folders (Foo.app/...) as their extension."""
     parts = path.replace("\\", "/").split("/")
-    for p in parts[:-1]:
-        folder_ext = p.lower().rstrip(". ").rsplit(".", 1)[-1] if "." in p.lstrip(".") else ""
-        if folder_ext in BUNDLES:
+    for i in range(len(parts) - 1):
+        folder_ext = bundle_ext(parts, i)
+        if folder_ext:
             return folder_ext  # anything inside a macOS bundle
     name = parts[-1].rstrip(". ")  # Windows drops trailing dots and spaces: "x.exe." runs as x.exe
-    if "." not in name.lstrip("."):
+    # A leading dot means a hidden file with no extension, but only at the start of the real
+    # name: a Mac keeps a backslash as an ordinary character, so "x\.terminal" is a .terminal.
+    hidden = parts[-1] == path.rsplit("/", 1)[-1]
+    if "." not in (name.lstrip(".") if hidden else name):
         return ""
     return name.rsplit(".", 1)[1].lower()
 
@@ -245,16 +273,24 @@ def finding(level: int, path: str, msg: str, **extra: object) -> dict[str, Any]:
     return {"level": level, "path": path, "msg": msg, **extra}
 
 
+def name_trick(path: str) -> str | None:
+    """Return how a name is built to look like something it isn't, if it is."""
+    if BIDI_RE.search(path):
+        return "contains hidden right-to-left characters used to fake a file's extension"
+    if "\\" in path:
+        return "has a backslash in its name, which hides the real name or extension from some checks"
+    return None
+
+
 def name_finding(path: str, category: str) -> tuple[dict[str, Any] | None, bool]:  # noqa: PLR0911 - one rule each
     """Return the finding for one file's name, and whether it is a program to count instead."""
     base = path.replace("\\", "/").rsplit("/", 1)[-1]
     ext = ext_of(path)
     kind = kind_of(ext)
     dots = base.lower().rstrip(". ").split(".")
-    if BIDI_RE.search(path):
-        return finding(
-            settings.DANGER, path, "contains hidden right-to-left characters used to fake a file's extension"
-        ), False
+    trick = name_trick(path)
+    if trick:
+        return finding(settings.DANGER, path, trick), False
     if len(dots) >= 3 and dots[-1] in EXEC and kind_of(dots[-2]) not in ("exec", "other", "archive"):
         msg = f"double extension: looks like .{dots[-2]} but is really a .{dots[-1]} program"
         return finding(settings.DANGER, path, msg), False

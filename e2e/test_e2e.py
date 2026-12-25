@@ -271,7 +271,7 @@ class LocalTorrents(unittest.TestCase):
         return item(item_id)
 
     def assertNotReleased(self, meta: dict):
-        res = st("release", meta["id"], check=False)
+        res = st("release", meta["id"], "--no-wait", check=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("stays in quarantine", res.stderr)
         self.assertFalse((released / meta["name"]).exists())
@@ -286,7 +286,7 @@ class LocalTorrents(unittest.TestCase):
         tamper = as_torrent(f"echo x >> '{files}/ST-E2E Clean Clip/clip.mkv' || touch '{files}/new'")
         self.assertNotEqual(tamper.returncode, 0, "the torrent user could change a scanned download")
 
-        res = st("release", meta["id"])
+        res = st("release", meta["id"], "--no-wait")
         dest = released / meta["name"]
         self.assertTrue(dest.is_dir(), res.stdout)
         expected = manifest["st-e2e-clean-clip"]["files"]
@@ -323,7 +323,7 @@ class LocalTorrents(unittest.TestCase):
         self.assertEqual(pdf, ["1", "False", "False"])
         self.assertNotIn("[Fonts]", vm(f"cat '{files}/episode.ass'").stdout)
 
-        st("release", meta["id"])
+        st("release", meta["id"], "--no-wait")
         dest = released / meta["name"]
         self.assertEqual(sorted(p.name for p in dest.iterdir()), ["episode.ass", "episode.mkv", "notes.pdf"])
         original_hash = manifest["st-e2e-real-media"]["files"]["episode.mkv"]
@@ -402,7 +402,7 @@ class PublicTorrents(unittest.TestCase):
         self.assertEqual(meta["scan"]["verdict"], "CLEAN", out.stdout)
         self.assertTrue(any(f.get("verified") for f in meta["scan"]["findings"]), out.stdout)
 
-        st("release", item_id, timeout=600)
+        st("release", item_id, "--no-wait", timeout=900)
         iso = released / name
         self.assertEqual(sh(["shasum", "-a", "256", str(iso)], timeout=600).stdout.split()[0], sha)
 
@@ -411,7 +411,7 @@ class PublicTorrents(unittest.TestCase):
         meta = item(item_id)
         self.assertEqual(meta["category"], "media")
         self.assertEqual(meta["scan"]["verdict"], "CLEAN", out.stdout)
-        st("release", item_id, timeout=600)
+        st("release", item_id, "--no-wait", timeout=900)
         movie = released / "Sintel" / "Sintel.mp4"
         self.assertTrue(movie.is_file())
         with open(movie, "rb") as fh:
