@@ -216,10 +216,13 @@ class StillRunning(FakeAria2):
 
 
 class Download(Base):
-    def download(self, rc, proc=None, cfg=None):
+    def download(self, rc, proc=None, cfg=None, files=(("Film/film.mkv", 10),)):
         d = self.quarantine / "abcdef0123"
         (d / "files").mkdir(parents=True, exist_ok=True)
-        meta = {"id": "abcdef0123", "total": 10, "status": "prechecked"}
+        for rel, size in files:
+            (d / "files" / rel).parent.mkdir(exist_ok=True)
+            (d / "files" / rel).write_bytes(b"x" * size)
+        self.meta = meta = {"id": "abcdef0123", "total": 10, "status": "prechecked"}
         with mock.patch.object(st.subprocess, "Popen", return_value=proc or FakeAria2(rc)) as popen:
             st.download(d, meta, cfg or dict(st.DEFAULTS), background=True)
         self.argv = popen.call_args.args[0]
@@ -233,6 +236,25 @@ class Download(Base):
 
     def test_unfinished_files_stay_writable_for_resume(self):
         self.assertEqual([c[-2] for c in self.download(1)], ["torrent:torrent"])
+
+    def test_exit_0_alone_doesnt_make_a_download_finished(self):
+        """Seen on the real VM: `get` lost its output (as when Terminal is closed), a signal killed
+        aria2, and systemd-run exits 0 for SIGPIPE, SIGTERM, SIGINT and SIGHUP."""
+        for name, files in {
+            "aria2's resume file is still there": (("Film/film.mkv", 10), ("Film.aria2", 61)),
+            "empty files": (("Film/film.mkv", 0), ("Film.aria2", 61)),
+            "nothing was created": (),
+        }.items():
+            with self.subTest(name):
+                shutil.rmtree(self.quarantine / "abcdef0123", ignore_errors=True)
+                self.run.reset_mock()
+                self.assertEqual([c[-2] for c in self.download(0, files=files)], ["torrent:torrent"])
+                self.assertEqual(self.meta["status"], "incomplete")
+                self.assertIn("stopped before finishing", self.meta["error"])
+
+    def test_a_download_that_is_itself_called_aria2_can_finish(self):
+        self.download(0, files=(("Film.aria2", 10),))
+        self.assertEqual(self.meta["status"], "downloaded")
 
     def test_aria2_runs_in_a_killable_unit(self):
         """runuser leaves a setsid() child running; a unit's cgroup doesn't."""
