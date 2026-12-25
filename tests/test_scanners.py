@@ -203,6 +203,13 @@ class ClamAV(unittest.TestCase):
         self.scan(clam(0))
         self.assertNotIn("-i", self.cmd)  # per-file lines are needed to account for every file
 
+    def test_looks_deeper_than_clamavs_15_folders(self):
+        # ClamAV silently skips deeper files. Debian's installer has drivers 15 folders down
+        # once unpacked, so the real thing came out SUSPICIOUS.
+        self.scan(clam(0))
+        depth = [int(a.split("=")[1]) for a in self.cmd if a.startswith("--max-dir-recursion=")]
+        self.assertEqual(depth, [1000])
+
     def test_unreadable_file_next_to_a_big_video_is_not_clean(self):
         # Reproduced in the VM: a mode-000 file in an archive, next to a movie ClamAV skips for size.
         film = self.put("files/Film/big.mkv")

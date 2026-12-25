@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import datetime
 import fcntl
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -87,6 +89,9 @@ NEVER_SIGNATURES = ("malware.expert.fp", "sigwhitelist.ign2")
 EXTRA_SIGNATURE_PREFIXES = ("Sanesecurity.", "winnow.")
 SANESECURITY_MIRROR = "https://mirror.rollernet.us/sanesecurity/"
 EXTRA_SIGNATURES_MAX_AGE_DAYS = 7
+# fangfrisch skips a list it checked in the last hour, so just after a refresh that
+# worked, every list was checked more recently than this.
+EXTRA_SIGNATURES_REFRESHED_SECONDS = 2 * 3600
 
 
 def fangfrisch_conf() -> str:
@@ -140,6 +145,22 @@ def fangfrisch_conf() -> str:
     )
 
 
+def extra_signatures_age() -> float | None:
+    """Seconds since every extra list was last checked against the mirror, or None if one never was.
+
+    From fangfrisch's own log, not the files' dates: a list its publisher hasn't changed
+    keeps its old date however often it's checked. The oldest check counts, since one
+    list can fail while the others work.
+    """
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{FANGFRISCH_DB}?mode=ro", uri=True)) as log:
+            checked = dict(log.execute("SELECT url, updated FROM refreshlog"))
+        oldest = min(datetime.datetime.fromisoformat(checked[SANESECURITY_MIRROR + n]) for n in EXTRA_SIGNATURES)
+    except (sqlite3.Error, KeyError, TypeError, ValueError):
+        return None
+    return time.time() - oldest.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
 def update_extra_signatures() -> str | None:
     """Configure fangfrisch, keep it refreshing hourly, and refresh now. Returns what went wrong, or None."""
     if not FANGFRISCH_CONF.exists() or FANGFRISCH_CONF.read_text() != fangfrisch_conf():
@@ -156,19 +177,23 @@ def update_extra_signatures() -> str | None:
         )
     system.run(["systemctl", "enable", "--now", "fangfrisch.timer"], capture_output=True)
     res = system.run(["systemctl", "start", "fangfrisch.service"], capture_output=True, text=True)
-    if res.returncode != 0 or not (settings.CLAMAV_DB / "badmacro.ndb").exists():
+    # fangfrisch exits 0 even when it couldn't reach the mirror, so ask its log too.
+    age = extra_signatures_age()
+    refreshed = age is not None and age < EXTRA_SIGNATURES_REFRESHED_SECONDS
+    if res.returncode != 0 or not refreshed or not (settings.CLAMAV_DB / "badmacro.ndb").exists():
         return "couldn't download Sanesecurity's extra signatures (see `journalctl -u fangfrisch`)"
     return None
 
 
 def extra_signatures_check() -> tuple[Any, ...]:
     """Return the health check for the extra ClamAV signatures as (state, title, detail, fix)."""
-    sigs = settings.CLAMAV_DB / "badmacro.ndb"
-    if not sigs.exists():
+    if not (settings.CLAMAV_DB / "badmacro.ndb").exists():
         return "warn", "Extra virus signatures aren't downloaded yet", "Update downloads Sanesecurity's", "update"
-    age = (time.time() - sigs.stat().st_mtime) / 86400
-    if age > EXTRA_SIGNATURES_MAX_AGE_DAYS:
-        return "warn", "Extra virus signatures are out of date", f"Last updated {age:.0f} days ago", "update"
+    age = extra_signatures_age()
+    if age is None:
+        return "warn", "Extra virus signatures may be out of date", "Some were never checked for updates", "update"
+    if age > EXTRA_SIGNATURES_MAX_AGE_DAYS * 86400:
+        return "warn", "Extra virus signatures are out of date", f"Last checked {age / 86400:.0f} days ago", "update"
     return "ok", "Extra virus signatures are current", "Sanesecurity's malware lists"
 
 
@@ -235,6 +260,9 @@ def clamav_cmd(roots: list[Path]) -> list[str]:
         # match before ClamAV's own signature, hiding it. Every match is reported instead.
         "clamscan",
         "-r",
+        # The default is 15, and deeper files are skipped without a word (unscanned_files()
+        # still catches those, so past this limit a download is held, not passed).
+        "--max-dir-recursion=1000",
         "--no-summary",
         "--stdout",
         "--scan-archive=yes",

@@ -1,19 +1,18 @@
 """End-to-end tests against the real VM: real Lima, aria2c, firewall, VPN, 7-Zip,
 ClamAV and VirusTotal. Nothing is faked.
 
-    python3 -m unittest discover -s e2e -v                              # ~2 min
+    python3 -m unittest discover -s e2e -v
     SAFETORRENT_E2E_INTERNET=1 python3 -m unittest discover -s e2e -v   # + real public torrents
 
 Needs the VM from `safetorrent setup` and a passing `safetorrent health`. Runs the
 real `safetorrent` command with a throwaway HOME whose config is a copy of yours
 with DOWNLOAD_DIR pointed at a temp folder, so nothing lands in your Downloads.
-Test torrents are purged from the VM afterwards.
-
-The local tests build their torrents inside the VM (see vm_fixtures.py) and seed
-them from the VM's loopback, so the files with the EICAR test string or a fake
-program header never exist on the Mac.
+Test torrents are purged from the VM afterwards. The local ones are built inside the
+VM (see vm_fixtures.py) and seeded from its loopback, so the files with the EICAR
+test string or a fake program header never exist on the Mac.
 """
 
+import contextlib
 import http.server
 import json
 import os
@@ -23,6 +22,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -30,7 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SAFETORRENT = ROOT / "safetorrent"
 VM = "safetorrent"
-WORK = "/var/lib/st-e2e"
+# On the quarantine disk: every job restores the system disk, which would wipe it.
+WORK = "/srv/quarantine/.st-e2e"
 PORT = 8731
 INTERNET = os.environ.get("SAFETORRENT_E2E_INTERNET") == "1"
 REAL_CONF_DIR = Path.home() / ".config" / "safetorrent"
@@ -127,11 +128,7 @@ def setUpModule():
 
     sh(["limactl", "copy", str(Path(__file__).with_name("vm_fixtures.py")), f"{VM}:/tmp/vm_fixtures.py"], env=env)
     vm(f"python3 /tmp/vm_fixtures.py build {WORK} {PORT} && rm /tmp/vm_fixtures.py", timeout=300)
-    vm(
-        "systemctl stop st-e2e-web 2>/dev/null; systemctl reset-failed st-e2e-web 2>/dev/null; "
-        f"systemd-run --quiet --unit st-e2e-web -p User=nobody -p WorkingDirectory={WORK}/www "
-        f"python3 -m http.server --bind 127.0.0.1 {PORT}"
-    )
+    serve_fixtures()
     torrents = tmp / "torrents"
     sh(["limactl", "copy", "-r", f"{VM}:{WORK}/torrents", str(torrents)], env=env)
     manifest = json.loads((torrents / "manifest.json").read_text())
@@ -139,6 +136,49 @@ def setUpModule():
     for leftover in json.loads(vm("python3 /opt/safetorrent/st-guest.py items").stdout)["items"]:
         if leftover["name"].startswith("ST-E2E "):
             purge(leftover["id"])
+
+
+def serve_fixtures(check=True) -> subprocess.CompletedProcess:
+    """Start the web server the local torrents download from, inside the VM."""
+    return vm(
+        "systemctl stop st-e2e-web 2>/dev/null; systemctl reset-failed st-e2e-web 2>/dev/null; "
+        f"systemd-run --quiet --unit st-e2e-web -p User=nobody -p WorkingDirectory={WORK}/www "
+        f"python3 -m http.server --bind 127.0.0.1 {PORT}",
+        check=check,
+        timeout=30,
+    )
+
+
+@contextlib.contextmanager
+def fixtures_served_after_restart():
+    """`get` restarts the VM from its sealed disk before it downloads, which stops the web
+    server. Start it again as soon as the VM is back, while `get` is still checking its gates."""
+
+    def boot_id() -> str:
+        try:
+            return vm("cat /proc/sys/kernel/random/boot_id", check=False, timeout=15).stdout.strip()
+        except subprocess.TimeoutExpired:
+            return ""
+
+    before, done, served = boot_id(), threading.Event(), []
+
+    def watch():
+        while not done.is_set() and not served:
+            if boot_id() not in ("", before):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    if serve_fixtures(check=False).returncode == 0:
+                        served.append(True)
+            time.sleep(0.5)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join(timeout=60)
+    if not served:
+        raise AssertionError("the VM wasn't restarted for this download, or the test's web server didn't start")
 
 
 def tearDownModule():
@@ -153,13 +193,19 @@ def cleanup():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def get(source: str, *options: str, timeout=900) -> tuple[subprocess.CompletedProcess, str]:
+def get(source: str, *options: str, timeout=900, check=True) -> tuple[subprocess.CompletedProcess, str]:
     """`safetorrent get` with --no-release, so the app (if open) never copies a test
     download into your real Downloads folder. Returns the output and the item id."""
-    out = st("get", source, "--no-release", *options, timeout=timeout)
-    item_id = vm("python3 /opt/safetorrent/st-guest.py last").stdout.strip()
-    used_ids.add(item_id)
-    return out, item_id
+    before = item_ids()
+    try:
+        out = st("get", source, "--no-release", *options, timeout=timeout, check=check)
+    finally:  # a failed download is purged too, but never one that was already there
+        used_ids.update(item_ids() - before)
+    return out, vm("python3 /opt/safetorrent/st-guest.py last").stdout.strip()
+
+
+def item_ids() -> set:
+    return {i["id"] for i in json.loads(vm("python3 /opt/safetorrent/st-guest.py items").stdout)["items"]}
 
 
 def findings(meta: dict, level: int) -> list[dict]:
@@ -168,6 +214,9 @@ def findings(meta: dict, level: int) -> list[dict]:
 
 class Isolation(unittest.TestCase):
     """The VM really is cut off, checked from inside the running VM."""
+
+    def setUp(self):
+        st("vpn")  # a release restarts the VM, which drops the firewall until the next job loads it
 
     def test_no_mac_folders_are_mounted(self):
         mounts = vm("cat /proc/mounts").stdout
@@ -185,27 +234,49 @@ class Isolation(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def assertOnlyTorrentUserBlocked(self, url: str, control_required: bool) -> None:
-        # The VM's normal user isn't firewalled: if it can reach the URL, the
-        # torrent user failing proves the firewall, not some unrelated outage.
-        control = vm(f"curl -s -o /dev/null -m 5 {url}", root=False, check=False)
-        if control.returncode != 0:
-            msg = f"the VM's normal user can't reach {url} either, so this check would prove nothing"
-            if control_required:
-                self.fail(msg)
-            self.skipTest(msg)
-        blocked = as_torrent(f"curl -s -o /dev/null -m 5 {url}")
-        self.assertNotEqual(blocked.returncode, 0, f"the torrent user reached the Mac at {url}")
+    def assertMacUnreachable(self, address: str, users=("torrent", "normal")) -> None:
+        port = self.mac_server()
+        # The control: the server is up and answers on this Mac.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as res:
+            self.assertEqual(res.status, 200)
+        cmd = f"curl -s -o /dev/null -m 5 http://{address}:{port}/"
+        for user in users:
+            with self.subTest(address=address, user=user):
+                res = as_torrent(cmd) if user == "torrent" else vm(cmd, root=False, check=False)
+                self.assertNotEqual(res.returncode, 0, f"the VM's {user} user reached the Mac at {address}")
 
-    def test_torrent_user_cannot_reach_the_mac(self):
-        self.assertOnlyTorrentUserBlocked(f"http://host.lima.internal:{self.mac_server()}/", control_required=True)
+    def test_nothing_in_the_vm_can_reach_the_mac(self):
+        """Not only the torrent user: Lima's hostLoopback is off for the whole VM."""
+        gateway = vm("ip route show default | awk '{print $3; exit}'").stdout.strip()
+        self.assertRegex(gateway, r"^\d+\.\d+\.\d+\.\d+$")
+        for address in ("host.lima.internal", gateway):
+            self.assertMacUnreachable(address)
 
     def test_torrent_user_cannot_reach_the_macs_home_network_address(self):
         lan = sh(["ipconfig", "getifaddr", "en0"], check=False).stdout.strip()
         if not lan:
             self.skipTest("the Mac has no address on en0")
-        # Lima's network often can't reach this address at all; then it's skipped.
-        self.assertOnlyTorrentUserBlocked(f"http://{lan}:{self.mac_server()}/", control_required=False)
+        # Whether anyone else in the VM can depends on Lima's network. That the firewall
+        # is what stops the torrent user is proved by the next test.
+        self.assertMacUnreachable(lan, users=("torrent",))
+
+    def test_firewall_keeps_the_torrent_user_off_private_networks(self):
+        """A private address the VM's normal user can reach, so the torrent user failing proves
+        the firewall. The Mac can't be that address (nothing in the VM can reach it), so it's
+        a server in a network namespace of its own, as if on a LAN."""
+        self.addCleanup(vm, "systemctl stop st-e2e-lan; ip link del st-e2e0; ip netns del st-e2e", check=False)
+        vm(
+            "set -e; ip netns add st-e2e; ip link add st-e2e0 type veth peer name st-e2e1 netns st-e2e; "
+            "ip addr add 10.213.7.1/30 dev st-e2e0; ip link set st-e2e0 up; "
+            "ip -n st-e2e addr add 10.213.7.2/30 dev st-e2e1; ip -n st-e2e link set st-e2e1 up; "
+            f"systemd-run --quiet --unit st-e2e-lan -p WorkingDirectory={WORK}/www "
+            "ip netns exec st-e2e python3 -m http.server --bind 10.213.7.2 8732"
+        )
+        url = "http://10.213.7.2:8732/"
+        control = vm(f"curl -s -o /dev/null -m 5 --retry 5 --retry-connrefused {url}", root=False, check=False)
+        self.assertEqual(control.returncode, 0, "the VM's normal user can't reach it either; this would prove nothing")
+        blocked = as_torrent(f"curl -s -o /dev/null -m 5 {url}")
+        self.assertNotEqual(blocked.returncode, 0, "the torrent user reached a private network")
 
     def test_loopback_is_the_only_private_address_allowed(self):
         gateway = vm("ip route show default | awk '{print $3; exit}'").stdout.strip()
@@ -251,21 +322,27 @@ class Isolation(unittest.TestCase):
         if not self.vpn_on():
             self.skipTest("USE_VPN is off")
         self.addCleanup(lambda: st("vpn", timeout=120, check=False))  # bring the tunnel back
+        # Looked up here: with the tunnel down nobody in the VM has DNS, and a name that doesn't
+        # resolve would hide whether the traffic itself is blocked.
+        pin = f"-4 --resolve api.ipify.org:443:{socket.gethostbyname('api.ipify.org')}"
         vm("wg-quick down wg0")
-        control = vm("curl -4 -s -o /dev/null -m 10 https://api.ipify.org", root=False, check=False)
+        control = vm(f"curl {pin} -s -o /dev/null -m 10 https://api.ipify.org", root=False, check=False)
         self.assertEqual(control.returncode, 0, "the VM itself has no internet; the check would prove nothing")
-        for flag in ("-4", "-6"):
-            with self.subTest(flag=flag):
-                leak = as_torrent(f"curl {flag} -s -m 10 https://api.ipify.org")
+        for flags in (pin, "-4", "-6"):
+            with self.subTest(flags=flags):
+                leak = as_torrent(f"curl {flags} -s -m 10 https://api.ipify.org")
                 self.assertNotEqual(leak.returncode, 0, f"traffic left without the VPN: {leak.stdout}")
 
 
 class LocalTorrents(unittest.TestCase):
     """The full pipeline on torrents seeded from inside the VM."""
 
-    def run_fixture(self, slug: str, *options: str) -> dict:
+    def run_fixture(self, slug: str, *options: str, exit_code=0) -> dict:
         fixture = manifest[slug]
-        out, item_id = get(str(torrents / f"{slug}.torrent"), *options)
+        used_ids.add(fixture["id"])  # before the download, so it's purged even if that fails
+        with fixtures_served_after_restart():
+            out, item_id = get(str(torrents / f"{slug}.torrent"), *options, check=False)
+        self.assertEqual(out.returncode, exit_code, out.stdout + out.stderr)
         self.assertEqual(item_id, fixture["id"], out.stdout)
         self.output = out.stdout
         return item(item_id)
@@ -377,7 +454,7 @@ class LocalTorrents(unittest.TestCase):
         self.assertNotReleased(meta)
 
     def test_rejected_torrent_downloads_nothing(self):
-        meta = self.run_fixture("st-e2e-rejected-double-extension")
+        meta = self.run_fixture("st-e2e-rejected-double-extension", exit_code=1)
         self.assertEqual(meta["precheck"]["verdict"], "REJECTED")
         self.assertEqual(meta["status"], "rejected")
         self.assertIn("Nothing was downloaded", self.output)
