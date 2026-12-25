@@ -1,17 +1,15 @@
 """End-to-end tests against the real VM: real Lima, aria2c, firewall, VPN, 7-Zip,
 ClamAV and VirusTotal. Nothing is faked.
 
-    python3 -m unittest discover -s e2e -v                              # ~2 min
+    python3 -m unittest discover -s e2e -v
     SAFETORRENT_E2E_INTERNET=1 python3 -m unittest discover -s e2e -v   # + real public torrents
 
 Needs the VM from `safetorrent setup` and a passing `safetorrent health`. Runs the
 real `safetorrent` command with a throwaway HOME whose config is a copy of yours
 with DOWNLOAD_DIR pointed at a temp folder, so nothing lands in your Downloads.
-Test torrents are purged from the VM afterwards.
-
-The local tests build their torrents inside the VM (see vm_fixtures.py) and seed
-them from the VM's loopback, so the files with the EICAR test string or a fake
-program header never exist on the Mac.
+Test torrents are purged from the VM afterwards. The local ones are built inside the
+VM (see vm_fixtures.py) and seeded from its loopback, so the files with the EICAR
+test string or a fake program header never exist on the Mac.
 """
 
 import contextlib
@@ -216,6 +214,9 @@ def findings(meta: dict, level: int) -> list[dict]:
 
 class Isolation(unittest.TestCase):
     """The VM really is cut off, checked from inside the running VM."""
+
+    def setUp(self):
+        st("vpn")  # a release restarts the VM, which drops the firewall until the next job loads it
 
     def test_no_mac_folders_are_mounted(self):
         mounts = vm("cat /proc/mounts").stdout
