@@ -26,11 +26,12 @@ VM = "safetorrent"
 MAX_BODY = 12 * 1024 * 1024
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 GUEST_SH = (  # installs a freshly pushed agent first, like GUEST_SCRIPT in ../safetorrent
-    "cd; if [ -f st-in/st-guest.py ]; then o=/opt/safetorrent; "
+    "cd; ( flock -w 60 9 || exit; if [ -f st-in/st-guest.py ]; then o=/opt/safetorrent; "
     "sudo rm -rf $o/stguest.new && sudo install -d -m 755 $o/stguest.new && "
     "sudo install -m 644 st-in/stguest/*.py $o/stguest.new/ && "
     "sudo rm -rf $o/stguest && sudo mv $o/stguest.new $o/stguest && "
-    "sudo install -D -m 755 st-in/st-guest.py $o/st-guest.py && rm -rf st-in/st-guest.py st-in/stguest; fi; "
+    "sudo install -D -m 755 st-in/st-guest.py $o/st-guest.py && rm -rf st-in/st-guest.py st-in/stguest; fi ) "
+    "9> .st-install.lock; "
     'exec sudo python3 /opt/safetorrent/st-guest.py --json "$@"'
 )
 
