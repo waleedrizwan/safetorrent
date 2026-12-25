@@ -260,6 +260,9 @@ def clamav_cmd(roots: list[Path]) -> list[str]:
         # match before ClamAV's own signature, hiding it. Every match is reported instead.
         "clamscan",
         "-r",
+        # The default is 15, and deeper files are skipped without a word (unscanned_files()
+        # still catches those, so past this limit a download is held, not passed).
+        "--max-dir-recursion=1000",
         "--no-summary",
         "--stdout",
         "--scan-archive=yes",
