@@ -1,0 +1,27 @@
+# safetorrent's host firewall on Windows (WSL). Loaded by safetorrent-firewall.service
+# at boot, and checked by host/gates.py before every download.
+#
+# The VM runs as the Linux user safetorrent-vm. QEMU's user-mode network makes the
+# guest's connections from this machine, as that user, so a guest that dials its
+# gateway reaches this machine's loopback, and anything else on the local network
+# reaches whatever listens there (the app, other WSL distros, Windows itself). This
+# refuses every new connection that user makes to a local or private address, except
+# Lima's SSH port into the VM itself and DNS (QEMU forwards the guest's lookups to the
+# resolvers in /etc/resolv.conf, which in WSL are local). The guest still reaches the
+# internet, as on a Mac. It has no IPv6 at all.
+table inet safetorrent {
+  set local4 {
+    type ipv4_addr; flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skuid "safetorrent-vm" ct state established,related accept
+    meta skuid "safetorrent-vm" meta nfproto ipv6 reject
+    meta skuid "safetorrent-vm" ip daddr 127.0.0.1 tcp dport 60922 accept
+    meta skuid "safetorrent-vm" ip daddr @local4 udp dport 53 accept
+    meta skuid "safetorrent-vm" ip daddr @local4 tcp dport 53 accept
+    meta skuid "safetorrent-vm" ip daddr @local4 reject
+  }
+}

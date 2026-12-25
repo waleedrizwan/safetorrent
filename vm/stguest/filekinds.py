@@ -111,6 +111,39 @@ EXEC = ALWAYS_DANGER | set(
     "sh bash zsh csh tcsh ksh fish run appimage deb rpm so py pyw pyc pl rb desktop apk jnlp".split()  # Linux/other
 )
 JUNK = {"url", "website", "webloc", "inetloc", "afploc", "ftploc", "vncloc", "mailloc", "newsloc", "atloc"}
+# What Windows runs, installs, mounts or hands to a handler that can run code, beyond
+# EXEC. Only the host side uses this, when it is Windows (the VM's verdicts don't).
+WINDOWS_RUNNABLE = {
+    "ocx",
+    "drv",
+    "psd1",
+    "ps1xml",
+    "wsc",
+    "sct",
+    "ins",
+    "isp",
+    "inf",
+    "scf",
+    "msh",
+    "mst",
+    "xll",
+    "xbap",
+    "diagcab",
+    "appxbundle",
+    "msixbundle",
+    "appinstaller",
+    "library-ms",
+    "searchconnector-ms",
+    "vhd",
+    "vhdx",
+    "url",
+    "website",
+    "cab",
+    "mde",
+    "ade",
+    "adp",
+    "msu",
+}
 WEB = {"html", "htm", "shtml", "xhtml", "mht", "mhtml", "svg"}  # open in a browser, where they can run scripts
 MEDIA_KINDS = {"video", "audio", "image"}
 

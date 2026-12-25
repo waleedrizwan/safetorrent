@@ -68,6 +68,14 @@ if (( state != 0 )); then
 fi
 CODE=$(launch_code) || { echo "SafeTorrent's server didn't answer; see $LOG" >&2; exit 1; }
 URL="http://127.0.0.1:$PORT/#c=$CODE"
+# Windows (WSL forwards 127.0.0.1 to Windows): an Edge app window, else the default
+# browser. The URL reaches PowerShell in an environment variable, never in the script.
+if [[ "${SAFETORRENT_HOST_OS:-}" == wsl ]] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+  cd /mnt/c 2>/dev/null || true
+  # shellcheck disable=SC2016  # PowerShell expands these
+  ST_URL="$URL" WSLENV="ST_URL${WSLENV:+:$WSLENV}" exec powershell.exe -NoProfile -NonInteractive -Command \
+    'try { Start-Process msedge -ArgumentList ("--app=" + $env:ST_URL), "--window-size=1280,860" -ErrorAction Stop } catch { Start-Process $env:ST_URL }'
+fi
 # A Chromium browser can show it as a standalone app window; otherwise use the default browser.
 for app in "Google Chrome" "Brave Browser" "Microsoft Edge"; do
   if [[ -d "/Applications/$app.app" ]]; then

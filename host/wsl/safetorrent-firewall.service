@@ -1,0 +1,13 @@
+[Unit]
+Description=safetorrent: keep the VM away from this machine's and the LAN's services
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/usr/sbin/nft delete table inet safetorrent 2>/dev/null; exec /usr/sbin/nft -f /etc/safetorrent/safetorrent.nft'
+ExecStop=/usr/sbin/nft delete table inet safetorrent
+
+[Install]
+WantedBy=multi-user.target

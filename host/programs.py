@@ -19,6 +19,8 @@ hold:    deletes every program from the stage, prints one JSON line {"held": [..
          and clears the execute bit on everything left.
 program: keeps everything, and keeps +x only on a Mach-O file or a bundle that passes
          both `codesign --verify --strict` and `spctl --assess`; everything else loses it.
+         On Windows (SAFETORRENT_HOST_OS=wsl) execute bits mean nothing; there the Mark of
+         the Web, set after this, makes SmartScreen check a program before it runs.
          Prints {"kept_executable": [...]}.
 
 Nothing here opens or runs the files' code. Runs on macOS's own Python 3.9.
@@ -69,9 +71,16 @@ def bundle_root(rel: str) -> str | None:
     return None
 
 
+# On Windows (WSL) the files land where Windows opens them, so Windows' own list of
+# things that run code counts too.
+WINDOWS = os.environ.get("SAFETORRENT_HOST_OS") == "wsl"
+
+
 def is_program_name(rel: str) -> bool:
     """Return True if a name says program, disk image, or something inside a macOS bundle."""
     ext = st.ext_of(rel)
+    if WINDOWS and ext in st.WINDOWS_RUNNABLE:
+        return True
     return bundle_root(rel) is not None or st.kind_of(ext) == "exec" or ext in ("iso", "img")
 
 
@@ -320,7 +329,7 @@ def program(stage: Path) -> dict[str, Any]:
     for rel in programs(stage):
         p = stage / rel
         macho = p.is_dir() or st.read_head(p, 8).startswith(MACHO)
-        if macho and trusted_code(p):
+        if macho and not WINDOWS and trusted_code(p):
             keep.append(rel)
     kept = {stage / rel for rel in keep}
     for rel, _size in st.walk_files(stage):

@@ -1,0 +1,44 @@
+#!/bin/bash
+# On Windows (WSL), safetorrent runs Lima as its own Linux user, safetorrent-vm, so the
+# host firewall (host/wsl/safetorrent.nft) can tell the VM's traffic apart from yours:
+# QEMU's user-mode network turns the guest's connections to its gateway into
+# connections to this machine's loopback, and Lima's hostLoopback switch only exists on
+# macOS. The safetorrent script and the app put this folder first on PATH, so every
+# `limactl` they run comes here.
+#
+# `limactl copy` reads files as safetorrent-vm, which can't read your private temp
+# folders, so the files are handed over as a tar on stdin and copied from a folder of
+# its own. Only copies into the VM are supported (nothing comes out this way).
+set -euo pipefail
+VM_USER=safetorrent-vm
+REAL=/usr/local/bin/limactl
+
+[[ -x "$REAL" ]] || { echo "Lima isn't installed. Run: safetorrent setup" >&2; exit 127; }
+
+if [[ "${1:-}" == copy ]]; then
+  shift
+  opts=()
+  while [[ "${1:-}" == -* ]]; do opts+=("$1"); shift; done
+  (( $# >= 2 )) || { echo "usage: limactl copy [-r] SRC... VM:DEST" >&2; exit 2; }
+  dest=${!#}
+  srcs=("${@:1:$#-1}")
+  tar_args=()
+  for s in "${srcs[@]}"; do
+    [[ "$s" != *:* ]] || { echo "only copies into the VM are supported" >&2; exit 2; }
+    s=$(realpath -e -- "$s")
+    tar_args+=(-C "$(dirname -- "$s")" "./$(basename -- "$s")")
+  done
+  cd /
+  # shellcheck disable=SC2016  # expanded by the inner shell
+  tar -cf - "${tar_args[@]}" | sudo -n -u "$VM_USER" -H -- /bin/bash -c '
+    set -euo pipefail
+    real=$1 dest=$2; shift 2
+    d=$(mktemp -d); trap "rm -rf \"\$d\"" EXIT
+    tar -xf - -C "$d" --no-same-owner --no-same-permissions
+    shopt -s dotglob nullglob
+    "$real" copy "$@" "$d"/* "$dest"' st-copy "$REAL" "$dest" ${opts[@]+"${opts[@]}"}
+  exit
+fi
+
+cd /
+exec sudo -n -u "$VM_USER" -H -- "$REAL" "$@"

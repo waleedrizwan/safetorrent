@@ -20,6 +20,8 @@ DNS_RESOLVER=1.1.1.1
 # /Volumes/MySSD/SafeTorrents.noindex). Keep the .noindex ending: Spotlight then
 # doesn't open and index what's released. The drive must keep extended attributes
 # (APFS or HFS+), or the quarantine flag can't be set and nothing is released.
+# On Windows (WSL) it must be on a Windows drive formatted NTFS, e.g. /mnt/e/SafeTorrents
+# for drive E:, so released files can carry the Mark of the Web.
 DOWNLOAD_DIR=~/Downloads/SafeTorrents.noindex
 
 # Minutes to keep seeding after a download finishes (0 = stop immediately).
