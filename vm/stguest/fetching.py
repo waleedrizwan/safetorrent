@@ -141,6 +141,17 @@ def stop_aria2(proc: subprocess.Popen[Any], unit: str) -> None:
         proc.wait()
 
 
+def all_there(files_dir: Path, total: int) -> bool:
+    """Whether aria2 really finished. Its exit status alone doesn't say: systemd-run exits 0
+    when a signal such as SIGPIPE or SIGTERM killed it (closing Terminal can do that).
+
+    aria2 keeps <name>.aria2 next to a download until every piece is verified. Sizes alone
+    don't say either: a file written out of order has its full size before it has no holes.
+    """
+    unfinished = any((files_dir / p.stem).exists() for p in files_dir.glob("*.aria2"))
+    return not unfinished and sum(size for _, size in store.walk_files(files_dir)) >= total
+
+
 def download(d: Path, meta: dict[str, Any], cfg: filekinds.Config, background: bool = False) -> bool:
     """Run aria2c. In the background, log progress to a file for the GUI.
 
@@ -191,6 +202,7 @@ def download(d: Path, meta: dict[str, Any], cfg: filekinds.Config, background: b
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT if out else None)
     ok, reason = wait_for_aria2(proc, cfg)
     stop_aria2(proc, unit)
+    ok = ok and all_there(files_dir, meta["total"])
     if out:
         out.close()
     if ok:
