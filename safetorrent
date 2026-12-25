@@ -241,21 +241,24 @@ vm_config() {
 push() {
   local stage
   stage=$(mktemp -d)
-  cp "$ROOT/vm/st-guest.py" "$stage/"
   mkdir "$stage/stguest" && cp "$ROOT"/vm/stguest/*.py "$stage/stguest/"
   if [[ -f "$CONF" ]]; then (umask 077; vm_config > "$stage/config"); fi
   if [[ -f "$CONF_DIR/wg0.conf" ]]; then cp "$CONF_DIR/wg0.conf" "$stage/"; else touch "$stage/no-vpn-config"; fi
   for extra in "$@"; do cp "$extra" "$stage/"; done
   limactl copy -r "$stage"/* "$VM:st-in/" >/dev/null
+  # Last: whoever talks to the VM next (the app polls it) installs the agent once this is there.
+  limactl copy "$ROOT/vm/st-guest.py" "$VM:st-in/" >/dev/null
   rm -rf "$stage"
 }
 
 # Run the VM agent as root. A freshly pushed agent (st-guest.py and its stguest
 # package) is installed to /opt first, root-owned, so background jobs never run a
-# file the VM user could edit. gui/server.py's GUEST_SH does the same.
+# file the VM user could edit. gui/server.py's GUEST_SH does the same, and the lock keeps
+# the two from installing at once, which could leave no agent at all.
 # shellcheck disable=SC2016  # expanded by the VM's shell, not here
 GUEST_SCRIPT='
     cd
+    ( flock -w 60 9 || exit
     if [ -f st-in/st-guest.py ]; then
       o=/opt/safetorrent
       sudo rm -rf $o/stguest.new && sudo install -d -m 755 $o/stguest.new &&
@@ -263,7 +266,7 @@ GUEST_SCRIPT='
         sudo rm -rf $o/stguest && sudo mv $o/stguest.new $o/stguest &&
         sudo install -D -m 755 st-in/st-guest.py $o/st-guest.py &&
         rm -rf st-in/st-guest.py st-in/stguest
-    fi
+    fi ) 9> .st-install.lock
     exec sudo python3 /opt/safetorrent/st-guest.py "$@"'
 
 # Whatever reaches the terminal goes through host/term_safe.py: the VM is untrusted,
