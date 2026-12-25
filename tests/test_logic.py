@@ -2,11 +2,13 @@
 VirusTotal verdicts, stale-state recovery, folder names. Run anywhere."""
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -109,6 +111,54 @@ class ExtraSignatures(unittest.TestCase):
             ):
                 st.update_extra_signatures()
             self.assertEqual(sorted(p.name for p in db.iterdir() if p.is_file()), ["badmacro.ndb", "conf"])
+
+    @contextlib.contextmanager
+    def lists(self, file_days=0.0, checked_hours=0.0, **by_name):
+        """The lists on disk and fangfrisch's own log: when each was last checked (None: never)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)
+            sigs = db / "badmacro.ndb"
+            sigs.write_text("x")
+            changed = time.time() - file_days * 86400
+            os.utime(sigs, (changed, changed))
+            with contextlib.closing(sqlite3.connect(db / "db.sqlite")) as log, log:
+                log.execute("CREATE TABLE refreshlog (url VARCHAR PRIMARY KEY, updated DATETIME)")
+                for name in st.EXTRA_SIGNATURES:
+                    hours = by_name.get(name.split(".")[0], checked_hours)
+                    if hours is None:
+                        continue
+                    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+                    row = (st.clamav.SANESECURITY_MIRROR + name, when.strftime("%Y-%m-%d %H:%M:%S.%f"))
+                    log.execute("INSERT INTO refreshlog VALUES (?, ?)", row)
+            with (
+                mock.patch.object(st.settings, "CLAMAV_DB", db),
+                mock.patch.object(st.clamav, "FANGFRISCH_CONF", db / "conf"),
+                mock.patch.object(st.clamav, "FANGFRISCH_DB", db / "db.sqlite"),
+                mock.patch.object(st.system, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            ):
+                yield db
+
+    def test_a_list_the_publisher_hasnt_changed_is_still_current(self):
+        with self.lists(file_days=16, checked_hours=0.5):
+            self.assertEqual(st.clamav.extra_signatures_check()[0], "ok")
+            self.assertIsNone(st.update_extra_signatures())
+
+    def test_a_refresh_that_failed_is_reported_though_fangfrisch_exits_0(self):
+        # Seen on the real VM: DNS was down, the unit still finished "successfully".
+        with self.lists(checked_hours=16 * 24):
+            self.assertIn("couldn't download", st.update_extra_signatures() or "")
+
+    def test_one_list_left_behind_is_enough_to_warn(self):
+        for hours in (16 * 24, None):
+            with self.subTest(hours=hours), self.lists(winnow_malware_links=hours):
+                self.assertEqual(st.clamav.extra_signatures_check()[0], "warn")
+                self.assertIsNotNone(st.update_extra_signatures())
+
+    def test_an_unreadable_log_warns(self):
+        with self.lists() as db:
+            (db / "db.sqlite").write_text("not a database")
+            self.assertEqual(st.clamav.extra_signatures_check()[0], "warn")
+            self.assertIsNotNone(st.update_extra_signatures())
 
 
 class Verdicts(unittest.TestCase):
